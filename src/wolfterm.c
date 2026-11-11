@@ -100,7 +100,8 @@ static void wolfSSH_CursorMove(WOLFSSH_HANDLE h, word32 x, word32 y, byte stomp)
 }
 
 
-/* clear screen (put ' ' chars) from (x1,y1) to (x2,y2) */
+/* clear screen (put ' ' chars in the current attributes) from (x1,y1) up to,
+ * not including, (x2,y2) */
 static void wolfSSH_ClearScreen(WOLFSSH_HANDLE handle, word32 x1, word32 y1, word32 x2, word32 y2)
 {
         CONSOLE_SCREEN_BUFFER_INFO info = { 0 };
@@ -110,7 +111,7 @@ static void wolfSSH_ClearScreen(WOLFSSH_HANDLE handle, word32 x1, word32 y1, wor
         word32 maxX = 0;
 
         GetConsoleScreenBufferInfo(handle, &info);
-        maxX = info.dwMaximumWindowSize.X;
+        maxX = info.dwSize.X; /* fills wrap at the buffer width */
         start.X = x1;
         start.Y = y1;
 
@@ -127,6 +128,7 @@ static void wolfSSH_ClearScreen(WOLFSSH_HANDLE handle, word32 x1, word32 y1, wor
         }
 
         FillConsoleOutputCharacterA(handle, ' ', fill, start, &w);
+        FillConsoleOutputAttribute(handle, info.wAttributes, fill, start, &w);
 }
 
 
@@ -533,78 +535,71 @@ static int wolfSSH_DoControlSeq(WOLFSSH* ssh, WOLFSSH_HANDLE handle, byte* buf, 
             wolfSSH_CursorMove(handle, args[0], 0, 0);
             break;
 
-        case 'J': /* erase display */
-            if (numArgs == 0) {
-                WLOG(WS_LOG_DEBUG, "CSI 'J' expects an argument");
-                args[0] = 2; /* default to erase screen */
-            }
+        case 'J': /* erase display; an omitted mode is 0 */
+        {
+            CONSOLE_SCREEN_BUFFER_INFO info = { 0 };
+            word32 x, y, end;
+
+            GetConsoleScreenBufferInfo(handle, &info);
+            x = (word32)info.dwCursorPosition.X;
+            y = (word32)info.dwCursorPosition.Y;
+            /* The display is the whole buffer, as CSI H addresses buffer
+             * rows from row 0. */
+            end = (word32)info.dwSize.Y;
 
             switch (args[0]) {
-                case 1: /* erase from start to cursor */
-                {
-                    CONSOLE_SCREEN_BUFFER_INFO info = { 0 };
-                    GetConsoleScreenBufferInfo(handle, &info);
-                    wolfSSH_ClearScreen(handle, 0, info.dwCursorPosition.Y,
-                            info.dwCursorPosition.X, info.dwCursorPosition.Y);
-                }
+                case 0: /* erase from cursor to end of buffer */
+                    wolfSSH_ClearScreen(handle, x, y, 0, end);
                     break;
 
-                case 2: /* erase whole display */
-                {
-                    CONSOLE_SCREEN_BUFFER_INFO info = { 0 };
-                    GetConsoleScreenBufferInfo(handle, &info);
-                    wolfSSH_ClearScreen(handle, 0, 0, info.dwSize.X, info.dwSize.Y);
-                }
+                case 1: /* erase from start of buffer through cursor */
+                    wolfSSH_ClearScreen(handle, 0, 0, x + 1, y);
+                    break;
+
+                case 2: /* erase whole buffer */
+                    wolfSSH_ClearScreen(handle, 0, 0, 0, end);
                     break;
 
                 case 3: /* erase whole display + */
-                {
-                    CONSOLE_SCREEN_BUFFER_INFO info = { 0 };
-                    GetConsoleScreenBufferInfo(handle, &info);
-                    wolfSSH_ClearScreen(handle, 0, 0, info.dwMaximumWindowSize.X,
+                    wolfSSH_ClearScreen(handle, 0, 0,
+                            info.dwMaximumWindowSize.X,
                             info.dwMaximumWindowSize.Y);
                     wolfSSH_CursorMove(handle, 0, 0, 1);
-                }
                     break;
 
                 default:
                     WLOG(WS_LOG_DEBUG, "Unexpected erase value %d", args[0]);
             }
             break;
+        }
 
-        case 'K':
-            if (numArgs == 0) { /* erase start of cursor to end of line */
-                {
-                    CONSOLE_SCREEN_BUFFER_INFO info = { 0 };
-                    GetConsoleScreenBufferInfo(handle, &info);
-                    wolfSSH_ClearScreen(handle, info.dwCursorPosition.X,
-                            info.dwCursorPosition.Y, info.dwMaximumWindowSize.X,
-                            info.dwCursorPosition.Y);
-                }
-                break;
-            }
-            else {
-                switch (args[0]) {
-                    case 1: /* erase start of line to cursor */
-                    {
-                        CONSOLE_SCREEN_BUFFER_INFO info = { 0 };
-                        GetConsoleScreenBufferInfo(handle, &info);
-                        wolfSSH_ClearScreen(handle, 0, info.dwCursorPosition.Y,
-                              info.dwCursorPosition.X, info.dwCursorPosition.Y);
-                    }
+        case 'K': /* erase line; an omitted mode is 0 */
+        {
+            CONSOLE_SCREEN_BUFFER_INFO info = { 0 };
+            word32 x, y;
+
+            GetConsoleScreenBufferInfo(handle, &info);
+            x = (word32)info.dwCursorPosition.X;
+            y = (word32)info.dwCursorPosition.Y;
+
+            switch (args[0]) {
+                case 0: /* erase from cursor to end of line */
+                    wolfSSH_ClearScreen(handle, x, y, info.dwSize.X, y);
                     break;
 
-                    case 2: /* erase whole line */
-                    {
-                        CONSOLE_SCREEN_BUFFER_INFO info = { 0 };
-                        GetConsoleScreenBufferInfo(handle, &info);
-                        wolfSSH_ClearScreen(handle, 0, info.dwCursorPosition.Y,
-                           info.dwMaximumWindowSize.X, info.dwCursorPosition.Y);
-                    }
+                case 1: /* erase from start of line through cursor */
+                    wolfSSH_ClearScreen(handle, 0, y, x + 1, y);
                     break;
-                }
+
+                case 2: /* erase whole line */
+                    wolfSSH_ClearScreen(handle, 0, y, info.dwSize.X, y);
+                    break;
+
+                default:
+                    WLOG(WS_LOG_DEBUG, "Unexpected erase value %d", args[0]);
             }
             break;
+        }
 
         case 'm':
             /* set display attributes */
