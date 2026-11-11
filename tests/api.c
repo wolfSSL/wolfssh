@@ -9715,6 +9715,211 @@ static void test_wolfSSH_ConvertConsole(void)
 }
 
 
+#ifdef USE_WINDOWS_API
+/* Run seq on an 'x'-filled buffer; return the character at (x,y). A win
+ * is set after the cursor, so the cursor can sit outside it. */
+static char ConsoleCsiCellWin(HANDLE h, const char* seq, COORD cursor,
+        const SMALL_RECT* win, SHORT x, SHORT y)
+{
+    WOLFSSH_CTX* ctx;
+    WOLFSSH* ssh;
+    CONSOLE_SCREEN_BUFFER_INFO info;
+    COORD origin = { 0, 0 };
+    COORD cell;
+    DWORD n = 0;
+    char c = 0;
+
+    AssertTrue(GetConsoleScreenBufferInfo(h, &info));
+    AssertTrue(FillConsoleOutputCharacterA(h, 'x',
+                (DWORD)info.dwSize.X * (DWORD)info.dwSize.Y, origin, &n));
+    AssertTrue(SetConsoleCursorPosition(h, cursor));
+    if (win != NULL) {
+        AssertTrue(SetConsoleWindowInfo(h, TRUE, win));
+    }
+
+    AssertNotNull(ctx = wolfSSH_CTX_new(WOLFSSH_ENDPOINT_SERVER, NULL));
+    AssertNotNull(ssh = wolfSSH_new(ctx));
+    AssertIntEQ(wolfSSH_ConvertConsole(ssh, h, (byte*)seq,
+                (word32)WSTRLEN(seq)), WS_SUCCESS);
+    wolfSSH_free(ssh);
+    wolfSSH_CTX_free(ctx);
+
+    cell.X = x;
+    cell.Y = y;
+    AssertTrue(ReadConsoleOutputCharacterA(h, &c, 1, cell, &n));
+    return c;
+}
+
+/* ConsoleCsiCellWin() with the cursor at (4,2) and the window unchanged. */
+static char ConsoleCsiCell(HANDLE h, const char* seq, SHORT x, SHORT y)
+{
+    COORD cursor = { 4, 2 };
+
+    return ConsoleCsiCellWin(h, seq, cursor, NULL, x, y);
+}
+
+/* Run seq with the cursor at (4,2) on cells in BACKGROUND_GREEN, with cur as
+ * the current attributes; return the attributes at (x,y). */
+static WORD ConsoleEraseAttr(HANDLE h, const char* seq, WORD cur,
+        SHORT x, SHORT y)
+{
+    WOLFSSH_CTX* ctx;
+    WOLFSSH* ssh;
+    CONSOLE_SCREEN_BUFFER_INFO info;
+    COORD origin = { 0, 0 };
+    COORD cursor = { 4, 2 };
+    COORD cell;
+    DWORD n = 0;
+    WORD a = 0;
+
+    AssertTrue(GetConsoleScreenBufferInfo(h, &info));
+    AssertTrue(FillConsoleOutputAttribute(h, BACKGROUND_GREEN,
+                (DWORD)info.dwSize.X * (DWORD)info.dwSize.Y, origin, &n));
+    AssertTrue(SetConsoleTextAttribute(h, cur));
+    AssertTrue(SetConsoleCursorPosition(h, cursor));
+
+    AssertNotNull(ctx = wolfSSH_CTX_new(WOLFSSH_ENDPOINT_SERVER, NULL));
+    AssertNotNull(ssh = wolfSSH_new(ctx));
+    AssertIntEQ(wolfSSH_ConvertConsole(ssh, h, (byte*)seq,
+                (word32)WSTRLEN(seq)), WS_SUCCESS);
+    wolfSSH_free(ssh);
+    wolfSSH_CTX_free(ctx);
+
+    cell.X = x;
+    cell.Y = y;
+    AssertTrue(ReadConsoleOutputAttribute(h, &a, 1, cell, &n));
+    return a;
+}
+
+/* Run seq from attributes start; return the resulting attributes. */
+static WORD ConsoleSgr(HANDLE h, WORD start, const char* seq)
+{
+    WOLFSSH_CTX* ctx;
+    WOLFSSH* ssh;
+    CONSOLE_SCREEN_BUFFER_INFO info;
+
+    AssertTrue(SetConsoleTextAttribute(h, start));
+    AssertNotNull(ctx = wolfSSH_CTX_new(WOLFSSH_ENDPOINT_SERVER, NULL));
+    AssertNotNull(ssh = wolfSSH_new(ctx));
+    /* the first call records start as the default attributes */
+    AssertIntEQ(wolfSSH_ConvertConsole(ssh, h, (byte*)seq,
+                (word32)WSTRLEN(seq)), WS_SUCCESS);
+    wolfSSH_free(ssh);
+    wolfSSH_CTX_free(ctx);
+
+    AssertTrue(GetConsoleScreenBufferInfo(h, &info));
+    return info.wAttributes;
+}
+#endif /* USE_WINDOWS_API */
+
+
+static void test_wolfSSH_ConvertConsole_csi(void)
+{
+#ifdef USE_WINDOWS_API
+    HANDLE h;
+    SHORT w, wh;
+    COORD size;
+    SMALL_RECT win;
+    CONSOLE_SCREEN_BUFFER_INFO info;
+    const WORD def = FOREGROUND_RED | FOREGROUND_GREEN | FOREGROUND_BLUE;
+    const WORD red = FOREGROUND_RED;
+
+    h = CreateConsoleScreenBuffer(GENERIC_READ | GENERIC_WRITE, 0, NULL,
+            CONSOLE_TEXTMODE_BUFFER, NULL);
+    if (h == INVALID_HANDLE_VALUE) {
+        return; /* no console attached */
+    }
+    AssertTrue(GetConsoleScreenBufferInfo(h, &info));
+    w = info.dwSize.X;
+
+    /* erase display: omitted and 0 erase cursor to end */
+    AssertIntEQ(ConsoleCsiCell(h, "\x1b[J", 3, 2), 'x');
+    AssertIntEQ(ConsoleCsiCell(h, "\x1b[J", 4, 2), ' ');
+    AssertIntEQ(ConsoleCsiCell(h, "\x1b[J", 0, 3), ' ');
+    AssertIntEQ(ConsoleCsiCell(h, "\x1b[0J", 3, 2), 'x');
+    AssertIntEQ(ConsoleCsiCell(h, "\x1b[0J", 4, 2), ' ');
+    /* 1J erases the rows above and the line through the cursor */
+    AssertIntEQ(ConsoleCsiCell(h, "\x1b[1J", 0, 0), ' ');
+    AssertIntEQ(ConsoleCsiCell(h, "\x1b[1J", w - 1, 1), ' ');
+    AssertIntEQ(ConsoleCsiCell(h, "\x1b[1J", 4, 2), ' ');
+    AssertIntEQ(ConsoleCsiCell(h, "\x1b[1J", 5, 2), 'x');
+
+    /* erase line */
+    AssertIntEQ(ConsoleCsiCell(h, "\x1b[K", 3, 2), 'x');
+    AssertIntEQ(ConsoleCsiCell(h, "\x1b[K", w - 1, 2), ' ');
+    AssertIntEQ(ConsoleCsiCell(h, "\x1b[K", 0, 3), 'x');
+    AssertIntEQ(ConsoleCsiCell(h, "\x1b[0K", 4, 2), ' ');
+    AssertIntEQ(ConsoleCsiCell(h, "\x1b[0K", 3, 2), 'x');
+    AssertIntEQ(ConsoleCsiCell(h, "\x1b[1K", 4, 2), ' ');
+    AssertIntEQ(ConsoleCsiCell(h, "\x1b[1K", 5, 2), 'x');
+    AssertIntEQ(ConsoleCsiCell(h, "\x1b[1K", w - 1, 1), 'x');
+
+    /* erased cells take the current attributes */
+    AssertIntEQ(ConsoleEraseAttr(h, "\x1b[K", def, 3, 2), BACKGROUND_GREEN);
+    AssertIntEQ(ConsoleEraseAttr(h, "\x1b[K", def, w - 1, 2), def);
+    AssertIntEQ(ConsoleEraseAttr(h, "\x1b[2J", def, 0, 0), def);
+
+    /* SGR arguments accumulate */
+    AssertIntEQ(ConsoleSgr(h, def, "\x1b[1;31m"), red | FOREGROUND_INTENSITY);
+    AssertIntEQ(ConsoleSgr(h, def, "\x1b[31;1m"), red | FOREGROUND_INTENSITY);
+    AssertIntEQ(ConsoleSgr(h, def, "\x1b[44;33m"),
+            BACKGROUND_BLUE | FOREGROUND_RED | FOREGROUND_GREEN);
+    AssertIntEQ(ConsoleSgr(h, def, "\x1b[31;0m"), def);
+    AssertIntEQ(ConsoleSgr(h, def, "\x1b[25m"), def);
+    /* SGR 39 restores the foreground colour, not the bold */
+    AssertIntEQ(ConsoleSgr(h, def, "\x1b[31;39m"), def);
+    AssertIntEQ(ConsoleSgr(h, def, "\x1b[1;31;39m"),
+            def | FOREGROUND_INTENSITY);
+
+    /* window scrolled down two rows: erase display clears the rows above
+     * it too, as CSI H can move the cursor there */
+    wh = (SHORT)(info.srWindow.Bottom - info.srWindow.Top + 1);
+    size.X = w;
+    size.Y = (SHORT)(wh + 4);
+    win.Left = 0;
+    win.Top = 2;
+    win.Right = info.srWindow.Right;
+    win.Bottom = (SHORT)(wh + 1);
+    if (SetConsoleScreenBufferSize(h, size)
+            && SetConsoleWindowInfo(h, TRUE, &win)
+            && GetConsoleScreenBufferInfo(h, &info)
+            && info.srWindow.Top == 2) {
+        COORD cur = { 4, 3 };
+        COORD out = { 4, 0 };
+
+        out.Y = (SHORT)(wh + 3); /* below the window */
+        AssertIntEQ(ConsoleCsiCellWin(h, "\x1b[1J", cur, &win, w - 1, 1),
+                ' ');
+        AssertIntEQ(ConsoleCsiCellWin(h, "\x1b[1J", cur, &win, 4, 3), ' ');
+        AssertIntEQ(ConsoleCsiCellWin(h, "\x1b[1J", cur, &win, 5, 3), 'x');
+        AssertIntEQ(ConsoleCsiCellWin(h, "\x1b[0J", cur, &win, 3, 3), 'x');
+        AssertIntEQ(ConsoleCsiCellWin(h, "\x1b[0J", cur, &win, w - 1,
+                    wh + 1), ' ');
+        AssertIntEQ(ConsoleCsiCellWin(h, "\x1b[0J", cur, &win, 0, wh + 2),
+                ' ');
+        AssertIntEQ(ConsoleCsiCellWin(h, "\x1b[2J", cur, &win, 0, 0), ' ');
+        AssertIntEQ(ConsoleCsiCellWin(h, "\x1b[2J", cur, &win, w - 1,
+                    wh + 1), ' ');
+        AssertIntEQ(ConsoleCsiCellWin(h, "\x1b[2J", cur, &win, 0, wh + 2),
+                ' ');
+        /* 2J then H: the cursor must not land on old text */
+        AssertIntEQ(ConsoleCsiCellWin(h, "\x1b[2J\x1b[H", cur, &win, 0, 0),
+                ' ');
+        AssertIntEQ(ConsoleCsiCellWin(h, "\x1b[2J\x1b[H", cur, &win, 5, 1),
+                ' ');
+        /* cursor below the window: 2J still clears the visible rows */
+        AssertIntEQ(ConsoleCsiCellWin(h, "\x1b[2J", out, &win, 0, 2), ' ');
+        AssertIntEQ(ConsoleCsiCellWin(h, "\x1b[2J", out, &win, 0, 3), ' ');
+        /* clear: H then 2J reaches the rows below the first screen */
+        AssertIntEQ(ConsoleCsiCellWin(h, "\x1b[H\x1b[2J", out, &win, 0,
+                    wh + 3), ' ');
+    }
+
+    CloseHandle(h);
+#endif /* USE_WINDOWS_API */
+}
+
+
 static void test_wolfSSH_ConstantCompare(void)
 {
     const byte a[] = { 0x01, 0x02, 0x03, 0x04 };
@@ -11602,6 +11807,7 @@ int wolfSSH_ApiTest(int argc, char** argv)
     test_wolfSSH_SetUsername();
     test_wolfSSH_SetChannelType();
     test_wolfSSH_ConvertConsole();
+    test_wolfSSH_ConvertConsole_csi();
     test_wolfSSH_DoModes();
     test_wolfSSH_CTX_UsePrivateKey_buffer();
     test_wolfSSH_CTX_UseCert_buffer();
