@@ -21777,6 +21777,57 @@ static void TestSftpFailedRequestsAnswered(void)
     wolfSSH_CTX_free(ctx);
 }
 
+/* An empty path arrives from GetStringRef() as a NULL pointer. The handlers
+ * must not pass it to memcpy() (UB even for a length of 0), and still resolve
+ * it to the start path. Issue 1400. */
+static void TestSftpEmptyPath(void)
+{
+    WOLFSSH_CTX* ctx;
+    WOLFSSH* ssh;
+    int rid = 950;
+    word32 idx;
+    byte pkt[3 * UINT32_SZ];
+    char cwd[WOLFSSH_MAX_FILENAME];
+
+    ctx = wolfSSH_CTX_new(WOLFSSH_ENDPOINT_SERVER, NULL);
+    AssertNotNull(ctx);
+    ssh = wolfSSH_new(ctx);
+    AssertNotNull(ssh);
+    AssertIntEQ(wolfSSH_SFTP_TestRecvStateInit(ssh), WS_SUCCESS);
+
+    WMEMSET(cwd, 0, sizeof(cwd));
+    AssertNotNull(WGETCWD(ssh->fs, cwd, sizeof(cwd) - 1));
+    AssertIntEQ(wolfSSH_SFTP_SetDefaultPath(ssh, cwd), WS_SUCCESS);
+
+    /* REALPATH copies the path itself */
+    idx = SftpBuildPathPkt(pkt, "", 0, 0, 0, 0);
+    AssertIntEQ(SftpRawRequest(ssh, WOLFSSH_FTP_REALPATH, ++rid, pkt, idx),
+            WS_SUCCESS);
+    {
+        const byte* reply;
+        word32 replySz;
+
+        reply = wolfSSH_SFTP_TestRecvReply(ssh, &replySz);
+        AssertNotNull(reply);
+        AssertTrue(replySz >= WOLFSSH_SFTP_HEADER);
+        AssertIntEQ(reply[LENGTH_SZ], WOLFSSH_FTP_NAME);
+        AssertIntEQ((int)SftpGetU32(reply + LENGTH_SZ + MSG_ID_SZ), rid);
+    }
+
+    /* STAT and LSTAT go through GetAndCleanPath() */
+    idx = SftpBuildPathPkt(pkt, "", 0, 0, 0, 0);
+    AssertIntEQ(SftpRawRequest(ssh, WOLFSSH_FTP_STAT, ++rid, pkt, idx),
+            WS_SUCCESS);
+    AssertSftpAttrsReply(ssh, rid);
+    AssertIntEQ(SftpRawRequest(ssh, WOLFSSH_FTP_LSTAT, ++rid, pkt, idx),
+            WS_SUCCESS);
+    AssertSftpAttrsReply(ssh, rid);
+
+    wolfSSH_SFTP_TestRecvStateFree(ssh);
+    wolfSSH_free(ssh);
+    wolfSSH_CTX_free(ctx);
+}
+
 #endif /* !NO_WOLFSSH_SERVER && !USE_WINDOWS_API && !NO_FILESYSTEM */
 
 #if !defined(NO_WOLFSSH_SERVER) && defined(USE_WINDOWS_API) && \
@@ -26222,6 +26273,8 @@ int main(int argc, char** argv)
     TestSftpSetStatAttributes();
     /* a refused request still gets its status reply */
     TestSftpFailedRequestsAnswered();
+    /* an empty path is not copied from NULL */
+    TestSftpEmptyPath();
     #endif
     #if !defined(NO_WOLFSSH_SERVER) && !defined(NO_FILESYSTEM)
     /* FXF_APPEND writes land at EOF regardless of the request offset */
