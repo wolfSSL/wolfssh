@@ -5940,6 +5940,9 @@ static int SendPacketFlush(WOLFSSH* ssh)
      * record the flush first. */
     ssh->txFlushCount++;
 
+    if (ssh->error == WS_WANT_WRITE)
+        ssh->error = WS_SUCCESS;
+
     WLOG(WS_LOG_DEBUG, "SB: Shrinking output buffer");
     ShrinkBuffer(&ssh->outputBuffer, 0);
     return WS_SUCCESS;
