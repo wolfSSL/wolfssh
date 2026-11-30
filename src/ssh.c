@@ -4819,6 +4819,10 @@ int wolfSSH_worker(WOLFSSH* ssh, word32* channelId)
                 ssh->error = rxErr;
             }
         }
+        else if (ret == WS_WANT_WRITE) {
+            /* The reply DoReceive() could not send has now gone out. */
+            ret = WS_SUCCESS;
+        }
     }
 
     /* WS_EXTDATA and WS_EOF report the channel too, so a multi-channel caller

@@ -362,6 +362,8 @@ WOLFSSH_LOCAL void wolfSSH_SFTP_ShowSizes(void);
 #ifdef WOLFSSH_TEST_INTERNAL
     WOLFSSH_API int wolfSSH_TestSftpBufferSend(WOLFSSH* ssh,
             byte* data, word32 sz, word32 idx);
+    WOLFSSH_API int wolfSSH_TestSftpBufferSendFinish(WOLFSSH* ssh,
+            byte* data, word32 sz, word32* idx);
     WOLFSSH_API int wolfSSH_TestSftpRecvSizeCheck(int sz);
     WOLFSSH_API int wolfSSH_TestSftpDoName(WOLFSSH* ssh);
     WOLFSSH_API int wolfSSH_TestSftpGetHandle(WOLFSSH* ssh, byte* handle,

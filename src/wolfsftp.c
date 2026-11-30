@@ -635,7 +635,9 @@ static int wolfSSH_SFTP_buffer_send(WOLFSSH* ssh, WS_SFTP_BUFFER* buffer)
     }
     ret = WS_SUCCESS;
 
-    if (buffer->idx < buffer->sz) {
+    while (buffer->idx < buffer->sz) {
+        int sent;
+
         sendSz = buffer->sz - buffer->idx;
     #ifdef WOLFSSH_TEST_INTERNAL
         /* Test hook: force a partial send to exercise the resume path. */
@@ -643,12 +645,26 @@ static int wolfSSH_SFTP_buffer_send(WOLFSSH* ssh, WS_SFTP_BUFFER* buffer)
             sendSz = ssh->testSftpSendCap;
         }
     #endif
-        ret = wolfSSH_stream_send(ssh, buffer->data + buffer->idx, sendSz);
-        if (ret > 0) {
-            buffer->idx += ret;
+        sent = wolfSSH_stream_send(ssh, buffer->data + buffer->idx, sendSz);
+        if (sent <= 0) {
+            ret = sent;
+            break;
         }
+        buffer->idx += sent;
+        ret = sent;
         WLOG(WS_LOG_SFTP, "SFTP buffer sent %d / %d bytes", buffer->idx,
             buffer->sz);
+
+        if (wolfSSH_OutputPending(ssh) || ssh->isKeying
+                || ssh->channelList == NULL
+                || ssh->channelList->peerWindowSz == 0) {
+            break;
+        }
+    #ifdef WOLFSSH_TEST_INTERNAL
+        if (ssh->testSftpSendCap > 0) {
+            break;
+        }
+    #endif
     }
 
     return ret;
@@ -706,6 +722,28 @@ int wolfSSH_TestSftpBufferSend(WOLFSSH* ssh,
     buffer.sz = sz;
     buffer.idx = idx;
     return wolfSSH_SFTP_buffer_send(ssh, &buffer);
+}
+
+
+int wolfSSH_TestSftpBufferSendFinish(WOLFSSH* ssh,
+        byte* data, word32 sz, word32* idx)
+{
+    WS_SFTP_BUFFER buffer;
+    int ret;
+
+    if (ssh == NULL || idx == NULL) {
+        return WS_BAD_ARGUMENT;
+    }
+    WMEMSET(&buffer, 0, sizeof(buffer));
+    buffer.data = data;
+    buffer.sz = sz;
+    buffer.idx = *idx;
+    ret = wolfSSH_SFTP_buffer_send(ssh, &buffer);
+    *idx = buffer.idx;
+    if (ret >= 0) {
+        ret = wolfSSH_SFTP_buffer_send_finish(ssh, &buffer);
+    }
+    return ret;
 }
 
 
@@ -2125,6 +2163,16 @@ int wolfSSH_SFTP_read(WOLFSSH* ssh)
                  * queued in the SSH output buffer waiting to be flushed. */
                 if (wolfSSH_SFTP_buffer_send_finish(ssh, &state->buffer)
                         != WS_SUCCESS) {
+                    if (!wolfSSH_OutputPending(ssh)) {
+                        if (ssh->isKeying) {
+                            ssh->error = WS_REKEYING;
+                            return WS_REKEYING;
+                        }
+                        if (ssh->channelList != NULL
+                                && ssh->channelList->peerWindowSz == 0) {
+                            ssh->error = WS_WINDOW_FULL;
+                        }
+                    }
                     return WS_FATAL_ERROR;
                 }
                 ret = WS_SUCCESS;
