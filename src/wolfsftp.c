@@ -2269,6 +2269,11 @@ int wolfSSH_SFTP_RecvRMDIR(WOLFSSH* ssh, int reqId, byte* data, word32 maxSz)
         return SFTP_SendBadMessage(ssh, reqId);
     }
 
+    if (strSz == 0 || str[0] == '\0') {
+        rc = SFTP_SendStatus(ssh, WOLFSSH_FTP_NOFILE, reqId, "No such file");
+        return (rc == WS_SUCCESS) ? WS_BAD_FILE_E : rc;
+    }
+
     ret = GetAndCleanPath(ssh, str, strSz, dir, sizeof(dir));
     if (ret != WS_SUCCESS && ret != WS_PERMISSIONS) {
         WLOG(WS_LOG_SFTP, "Unable to resolve directory path");

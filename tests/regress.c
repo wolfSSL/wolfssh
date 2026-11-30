@@ -20948,7 +20948,8 @@ static void TestSftpFailedRequestsAnswered(void)
 
 /* An empty path arrives from GetStringRef() as a NULL pointer. The handlers
  * must not pass it to memcpy() (UB even for a length of 0), and still resolve
- * it to the start path. Issue 1400. */
+ * it to the start path. RMDIR refuses it with NO_SUCH_FILE, as OpenSSH does,
+ * rather than removing the start directory. Issue 1400. */
 static void TestSftpEmptyPath(void)
 {
     WOLFSSH_CTX* ctx;
@@ -20956,7 +20957,10 @@ static void TestSftpEmptyPath(void)
     int rid = 950;
     word32 idx;
     byte pkt[3 * UINT32_SZ];
-    char cwd[WOLFSSH_MAX_FILENAME];
+    /* short enough that the fixture suffix below still fits a full path */
+    char cwd[WOLFSSH_MAX_FILENAME - 64];
+    char start[WOLFSSH_MAX_FILENAME];
+    WSTAT_T st;
 
     ctx = wolfSSH_CTX_new(WOLFSSH_ENDPOINT_SERVER, NULL);
     AssertNotNull(ctx);
@@ -20965,32 +20969,60 @@ static void TestSftpEmptyPath(void)
     AssertIntEQ(wolfSSH_SFTP_TestRecvStateInit(ssh), WS_SUCCESS);
 
     WMEMSET(cwd, 0, sizeof(cwd));
-    AssertNotNull(WGETCWD(ssh->fs, cwd, sizeof(cwd) - 1));
+    if (WGETCWD(ssh->fs, cwd, sizeof(cwd) - 1) == NULL) {
+        wolfSSH_SFTP_TestRecvStateFree(ssh);
+        wolfSSH_free(ssh);
+        wolfSSH_CTX_free(ctx);
+        return;
+    }
     AssertIntEQ(wolfSSH_SFTP_SetDefaultPath(ssh, cwd), WS_SUCCESS);
 
-    /* REALPATH copies the path itself */
+    /* REALPATH copies the path itself, and names the start path */
     idx = SftpBuildPathPkt(pkt, "", 0, 0, 0, 0);
     AssertIntEQ(SftpRawRequest(ssh, WOLFSSH_FTP_REALPATH, ++rid, pkt, idx),
             WS_SUCCESS);
     {
         const byte* reply;
         word32 replySz;
+        word32 nameSz;
+        word32 nameIdx = WOLFSSH_SFTP_HEADER + UINT32_SZ;
 
         reply = wolfSSH_SFTP_TestRecvReply(ssh, &replySz);
         AssertNotNull(reply);
-        AssertTrue(replySz >= WOLFSSH_SFTP_HEADER);
+        AssertTrue(replySz >= nameIdx + UINT32_SZ);
         AssertIntEQ(reply[LENGTH_SZ], WOLFSSH_FTP_NAME);
         AssertIntEQ((int)SftpGetU32(reply + LENGTH_SZ + MSG_ID_SZ), rid);
+        AssertIntEQ((int)SftpGetU32(reply + WOLFSSH_SFTP_HEADER), 1);
+        nameSz = SftpGetU32(reply + nameIdx);
+        AssertTrue(replySz >= nameIdx + UINT32_SZ + nameSz);
+        AssertIntEQ((int)nameSz, (int)WSTRLEN(cwd));
+        AssertIntEQ(WMEMCMP(reply + nameIdx + UINT32_SZ, cwd, nameSz), 0);
     }
 
     /* STAT and LSTAT go through GetAndCleanPath() */
-    idx = SftpBuildPathPkt(pkt, "", 0, 0, 0, 0);
     AssertIntEQ(SftpRawRequest(ssh, WOLFSSH_FTP_STAT, ++rid, pkt, idx),
             WS_SUCCESS);
     AssertSftpAttrsReply(ssh, rid);
     AssertIntEQ(SftpRawRequest(ssh, WOLFSSH_FTP_LSTAT, ++rid, pkt, idx),
             WS_SUCCESS);
     AssertSftpAttrsReply(ssh, rid);
+
+    /* an empty start directory survives RMDIR "", and RMDIR of a lone NUL */
+    WSNPRINTF(start, sizeof(start), "%s/wolfssh_empty_%lu.dir", cwd,
+            SFTP_TEST_PID());
+    (void)WRMDIR(ssh->fs, start);
+    AssertIntEQ(WMKDIR(ssh->fs, start, 0755), 0);
+    AssertIntEQ(wolfSSH_SFTP_SetDefaultPath(ssh, start), WS_SUCCESS);
+    AssertIntEQ(SftpRawRequest(ssh, WOLFSSH_FTP_RMDIR, ++rid, pkt, idx),
+            WS_BAD_FILE_E);
+    AssertSftpStatusReply(ssh, rid, WOLFSSH_FTP_NOFILE);
+    AssertIntEQ(WSTAT(ssh->fs, start, &st), 0);
+    idx = SftpBuildPathPkt(pkt, "", 1, 0, 0, 0);
+    AssertIntEQ(SftpRawRequest(ssh, WOLFSSH_FTP_RMDIR, ++rid, pkt, idx),
+            WS_BAD_FILE_E);
+    AssertSftpStatusReply(ssh, rid, WOLFSSH_FTP_NOFILE);
+    AssertIntEQ(WSTAT(ssh->fs, start, &st), 0);
+    (void)WRMDIR(ssh->fs, start);
 
     wolfSSH_SFTP_TestRecvStateFree(ssh);
     wolfSSH_free(ssh);
