@@ -629,6 +629,26 @@ static void TestOutputBacklogBoundedUnimplemented(void)
     WFREE(in, NULL, DYNTYPE_BUFFER);
 }
 
+/* A reply blocked inside DoReceive() and then flushed by the same worker pass
+ * leaves nothing to wait on, so the worker reports success. T124. */
+static void TestWorkerBlockedReplyFlushed(void)
+{
+    ChannelOpenHarness harness;
+    byte in[REGRESS_BACKLOG_PKT_SZ];
+    word32 inSz;
+
+    inSz = BuildPacket(REGRESS_BACKLOG_UNIMPL_MSGID, in, sizeof(in));
+    InitChannelOpenHarness(&harness, in, inSz);
+    harness.io.blockNext = 1;
+
+    AssertIntEQ(wolfSSH_worker(harness.ssh, NULL), WS_SUCCESS);
+    AssertIntEQ(wolfSSH_get_error(harness.ssh), WS_SUCCESS);
+    AssertIntEQ(wolfSSH_OutputPending(harness.ssh), 0);
+    AssertTrue(harness.io.outSz > 0);
+
+    FreeChannelOpenHarness(&harness);
+}
+
 #ifdef WOLFSSH_KEYBOARD_INTERACTIVE
 /* Build a plaintext SSH_MSG_USERAUTH_INFO_RESPONSE. The wire response count is
  * "responseCount"; "stringCount" "x" response strings are actually appended.
@@ -19055,6 +19075,45 @@ static void TestSftpConnectPreFlushStartsRekey(void)
 #endif /* KEXDH_REPLY_REGRESS_KEX_ALGO */
 
 
+/* A flush that empties the output buffer clears the WS_WANT_WRITE an earlier
+ * blocked flush left in ssh->error, so wolfSSH_get_error() does not report a
+ * wait on a socket with nothing to send. Issue 1401, T75. */
+static void TestSendPacketClearsStaleWantWrite(void)
+{
+    WOLFSSH_CTX* ctx;
+    WOLFSSH* ssh;
+    MemIo io;
+    byte out[64];
+
+    ctx = wolfSSH_CTX_new(WOLFSSH_ENDPOINT_SERVER, NULL);
+    AssertNotNull(ctx);
+    wolfSSH_SetIORecv(ctx, MemRecv);
+    wolfSSH_SetIOSend(ctx, MemSend);
+    ssh = wolfSSH_new(ctx);
+    AssertNotNull(ssh);
+    MemIoInit(&io, NULL, 0, out, sizeof(out));
+    wolfSSH_SetIOReadCtx(ssh, &io);
+    wolfSSH_SetIOWriteCtx(ssh, &io);
+    AssertIntEQ(wolfSSH_SetHighwater(ssh, 0), WS_SUCCESS);
+
+    /* 8 bytes framed and unsent; outputBuffer holds at least 16 */
+    ssh->outputBuffer.length = 8;
+    ssh->outputBuffer.idx = 0;
+
+    io.blockNext = 1;
+    AssertIntEQ(wolfSSH_SendPacket(ssh), WS_WANT_WRITE);
+    AssertIntEQ(wolfSSH_get_error(ssh), WS_WANT_WRITE);
+    AssertIntEQ(wolfSSH_OutputPending(ssh), 1);
+
+    AssertIntEQ(wolfSSH_SendPacket(ssh), WS_SUCCESS);
+    AssertIntEQ(wolfSSH_OutputPending(ssh), 0);
+    AssertIntEQ(io.outSz, 8);
+    AssertIntEQ(wolfSSH_get_error(ssh), WS_SUCCESS);
+
+    wolfSSH_free(ssh);
+    wolfSSH_CTX_free(ctx);
+}
+
 #ifdef WOLFSSH_SFTP
 /* Test that wolfSSH_SFTP_buffer_send() properly handles WS_WANT_WRITE when
  * SSH output buffer has pending data. This is a regression test for
@@ -19120,6 +19179,56 @@ static void TestSftpBufferSendPendingOutput(void)
 
     /* Verify the SSH output buffer still has pending data */
     AssertTrue(ssh->outputBuffer.length > ssh->outputBuffer.idx);
+
+    wolfSSH_free(ssh);
+    wolfSSH_CTX_free(ctx);
+}
+
+/* A buffer cut short by the maximum packet size, with the window still open,
+ * goes out in full. A blocked socket is still WS_WANT_WRITE. Issue 1401. */
+static void TestSftpBufferSendPacketCap(void)
+{
+    WOLFSSH_CTX* ctx;
+    WOLFSSH* ssh;
+    WOLFSSH_CHANNEL* channel;
+    MemIo io;
+    byte out[1024];
+    byte data[64];
+    word32 idx;
+
+    ctx = wolfSSH_CTX_new(WOLFSSH_ENDPOINT_SERVER, NULL);
+    AssertNotNull(ctx);
+    wolfSSH_SetIORecv(ctx, MemRecv);
+    wolfSSH_SetIOSend(ctx, MemSend);
+    ssh = wolfSSH_new(ctx);
+    AssertNotNull(ssh);
+    MemIoInit(&io, NULL, 0, out, sizeof(out));
+    wolfSSH_SetIOReadCtx(ssh, &io);
+    wolfSSH_SetIOWriteCtx(ssh, &io);
+    AssertIntEQ(wolfSSH_SetHighwater(ssh, 0), WS_SUCCESS);
+
+    channel = ChannelNew(ssh, ID_CHANTYPE_SESSION, 1024, 1024);
+    AssertNotNull(channel);
+    AssertIntEQ(ChannelAppend(ssh, channel), WS_SUCCESS);
+    WMEMSET(data, 0x5A, sizeof(data));
+
+    /* each packet takes 16 bytes, and the window has room for them all */
+    channel->peerWindowSz = 1024;
+    channel->peerMaxPacketSz = 16;
+    idx = 0;
+    AssertIntEQ(wolfSSH_TestSftpBufferSendFinish(ssh, data, sizeof(data),
+            &idx), WS_SUCCESS);
+    AssertIntEQ(idx, sizeof(data));
+    AssertIntEQ(wolfSSH_OutputPending(ssh), 0);
+
+    /* a blocked socket holds the first packet */
+    io.blockNext = 1;
+    idx = 0;
+    AssertIntEQ(wolfSSH_TestSftpBufferSendFinish(ssh, data, sizeof(data),
+            &idx), WS_WANT_WRITE);
+    AssertIntEQ(idx, 16);
+    AssertIntEQ(wolfSSH_get_error(ssh), WS_WANT_WRITE);
+    AssertIntEQ(wolfSSH_OutputPending(ssh), 1);
 
     wolfSSH_free(ssh);
     wolfSSH_CTX_free(ctx);
@@ -21854,6 +21963,150 @@ static void TestSftpEmptyPath(void)
     AssertSftpStatusReply(ssh, rid, WOLFSSH_FTP_NOFILE);
     AssertIntEQ(WSTAT(ssh->fs, start, &st), 0);
     (void)WRMDIR(ssh->fs, start);
+
+    wolfSSH_SFTP_TestRecvStateFree(ssh);
+    wolfSSH_free(ssh);
+    wolfSSH_CTX_free(ctx);
+}
+
+/* A REALPATH reply larger than the peer's window leaves nothing queued, so
+ * wolfSSH_SFTP_read() reports WS_WINDOW_FULL, not WS_WANT_WRITE. A
+ * WINDOW_ADJUST from the peer then lets the next call finish the reply.
+ * Issue 1401. */
+static void TestSftpServerReplyWindowFull(void)
+{
+    WOLFSSH_CTX* ctx;
+    WOLFSSH* ssh;
+    WOLFSSH_CHANNEL* channel;
+    MemIo io;
+    byte out[2048];
+    byte in[64];
+    byte req[14];
+    byte adjust[8];
+    word32 inSz;
+    char cwd[WOLFSSH_MAX_FILENAME];
+
+    ctx = wolfSSH_CTX_new(WOLFSSH_ENDPOINT_SERVER, NULL);
+    AssertNotNull(ctx);
+    wolfSSH_SetIORecv(ctx, MemRecv);
+    wolfSSH_SetIOSend(ctx, MemSend);
+    ssh = wolfSSH_new(ctx);
+    AssertNotNull(ssh);
+    MemIoInit(&io, in, 0, out, sizeof(out));
+    wolfSSH_SetIOReadCtx(ssh, &io);
+    wolfSSH_SetIOWriteCtx(ssh, &io);
+    AssertIntEQ(wolfSSH_SetHighwater(ssh, 0), WS_SUCCESS);
+    ssh->acceptState = ACCEPT_SERVER_USERAUTH_SENT;
+
+    WMEMSET(cwd, 0, sizeof(cwd));
+    AssertNotNull(WGETCWD(ssh->fs, cwd, sizeof(cwd) - 1));
+    AssertIntEQ(wolfSSH_SFTP_SetDefaultPath(ssh, cwd), WS_SUCCESS);
+
+    channel = ChannelNew(ssh, ID_CHANTYPE_SESSION, 1024, 1024);
+    AssertNotNull(channel);
+    AssertIntEQ(ChannelAppend(ssh, channel), WS_SUCCESS);
+    channel->peerWindowSz = 20;
+    channel->peerMaxPacketSz = 1024;
+
+    /* REALPATH ".", request id 1 */
+    SftpPutU32(10, req);
+    req[LENGTH_SZ] = WOLFSSH_FTP_REALPATH;
+    SftpPutU32(1, req + LENGTH_SZ + MSG_ID_SZ);
+    SftpPutU32(1, req + WOLFSSH_SFTP_HEADER);
+    req[WOLFSSH_SFTP_HEADER + UINT32_SZ] = '.';
+    AssertIntEQ(wolfSSH_TestChannelPutData(channel, req, sizeof(req)),
+            WS_SUCCESS);
+
+    AssertIntEQ(wolfSSH_SFTP_read(ssh), WS_FATAL_ERROR);
+    AssertIntEQ(wolfSSH_get_error(ssh), WS_WINDOW_FULL);
+    AssertIntEQ(wolfSSH_OutputPending(ssh), 0);
+    AssertIntEQ(channel->peerWindowSz, 0);
+
+    SftpPutU32(channel->channel, adjust);
+    SftpPutU32(4096, adjust + UINT32_SZ);
+    inSz = WrapPacket(MSGID_CHANNEL_WINDOW_ADJUST, adjust, sizeof(adjust),
+            in, sizeof(in));
+    MemIoInit(&io, in, inSz, out, sizeof(out));
+
+    AssertIntEQ(wolfSSH_SFTP_read(ssh), WS_SUCCESS);
+    AssertIntEQ(wolfSSH_OutputPending(ssh), 0);
+    AssertIntEQ(io.inOff, inSz);
+    AssertTrue(io.outSz > 0);
+
+    wolfSSH_SFTP_TestRecvStateFree(ssh);
+    wolfSSH_free(ssh);
+    wolfSSH_CTX_free(ctx);
+}
+
+/* Stands in for a rekey starting: the highwater mark fires on a send and the
+ * session is keying when the send returns. */
+static int SftpRekeyHighwaterCb(byte side, void* ctx)
+{
+    WOLFSSH* ssh = (WOLFSSH*)ctx;
+
+    WOLFSSH_UNUSED(side);
+    ssh->isKeying |= WOLFSSH_SELF_IS_KEYING;
+    return WS_SUCCESS;
+}
+
+/* A rekey that starts partway through a multi-packet REALPATH reply stops the
+ * reply with nothing queued, so wolfSSH_SFTP_read() returns WS_REKEYING and
+ * frames no more CHANNEL_DATA. Issue 1401. */
+static void TestSftpServerReplyRekey(void)
+{
+    WOLFSSH_CTX* ctx;
+    WOLFSSH* ssh;
+    WOLFSSH_CHANNEL* channel;
+    MemIo io;
+    byte out[2048];
+    byte req[14];
+    char cwd[WOLFSSH_MAX_FILENAME];
+    word32 idx = 0;
+    int dataPkts = 0;
+
+    ctx = wolfSSH_CTX_new(WOLFSSH_ENDPOINT_SERVER, NULL);
+    AssertNotNull(ctx);
+    wolfSSH_SetIORecv(ctx, MemRecv);
+    wolfSSH_SetIOSend(ctx, MemSend);
+    wolfSSH_SetHighwaterCb(ctx, 1, SftpRekeyHighwaterCb);
+    ssh = wolfSSH_new(ctx);
+    AssertNotNull(ssh);
+    MemIoInit(&io, NULL, 0, out, sizeof(out));
+    wolfSSH_SetIOReadCtx(ssh, &io);
+    wolfSSH_SetIOWriteCtx(ssh, &io);
+    ssh->acceptState = ACCEPT_SERVER_USERAUTH_SENT;
+
+    WMEMSET(cwd, 0, sizeof(cwd));
+    AssertNotNull(WGETCWD(ssh->fs, cwd, sizeof(cwd) - 1));
+    AssertIntEQ(wolfSSH_SFTP_SetDefaultPath(ssh, cwd), WS_SUCCESS);
+
+    channel = ChannelNew(ssh, ID_CHANTYPE_SESSION, 1024, 1024);
+    AssertNotNull(channel);
+    AssertIntEQ(ChannelAppend(ssh, channel), WS_SUCCESS);
+    channel->peerWindowSz = 1024;
+    channel->peerMaxPacketSz = 16;
+
+    /* REALPATH ".", request id 1 */
+    SftpPutU32(10, req);
+    req[LENGTH_SZ] = WOLFSSH_FTP_REALPATH;
+    SftpPutU32(1, req + LENGTH_SZ + MSG_ID_SZ);
+    SftpPutU32(1, req + WOLFSSH_SFTP_HEADER);
+    req[WOLFSSH_SFTP_HEADER + UINT32_SZ] = '.';
+    AssertIntEQ(wolfSSH_TestChannelPutData(channel, req, sizeof(req)),
+            WS_SUCCESS);
+
+    AssertIntEQ(wolfSSH_SFTP_read(ssh), WS_REKEYING);
+    AssertIntEQ(wolfSSH_get_error(ssh), WS_REKEYING);
+    AssertIntEQ(wolfSSH_OutputPending(ssh), 0);
+
+    /* the transport is plaintext: count the CHANNEL_DATA packets sent */
+    while (idx + UINT32_SZ + PAD_LENGTH_SZ + MSG_ID_SZ <= io.outSz) {
+        if (out[idx + UINT32_SZ + PAD_LENGTH_SZ] == MSGID_CHANNEL_DATA)
+            dataPkts++;
+        idx += UINT32_SZ + SftpGetU32(out + idx);
+    }
+    AssertIntEQ(idx, io.outSz);
+    AssertIntEQ(dataPkts, 1);
 
     wolfSSH_SFTP_TestRecvStateFree(ssh);
     wolfSSH_free(ssh);
@@ -25861,6 +26114,7 @@ int main(int argc, char** argv)
     TestShortPaddingPacketWiped();
     TestPendingUserAuthPacketKept();
     TestOutputBacklogBoundedUnimplemented();
+    TestWorkerBlockedReplyFlushed();
 #ifdef WOLFSSH_KEYBOARD_INTERACTIVE
     TestKbInfoResponseCountMismatchSendsFailure();
     TestKbInfoResponseMismatchKeepsFraming();
@@ -26254,12 +26508,16 @@ int main(int argc, char** argv)
     #endif
 #endif
 
+    /* a completed flush clears a stale WS_WANT_WRITE */
+    TestSendPacketClearsStaleWantWrite();
 #ifdef WOLFSSH_SFTP
 #ifndef NO_WOLFSSH_CLIENT
     TestOct2DecRejectsInvalidNonLeadingDigit();
     TestSftpClientReplyLenBound();
 #endif
     TestSftpBufferSendPendingOutput();
+    /* a packet-size cut is not reported as WS_WANT_WRITE */
+    TestSftpBufferSendPacketCap();
     /* the attribute encoder and decoder agree, extensions included */
     TestSftpAttributesRoundTrip();
     #if !defined(NO_WOLFSSH_SERVER) && !defined(USE_WINDOWS_API) && \
@@ -26307,6 +26565,10 @@ int main(int argc, char** argv)
     TestSftpFailedRequestsAnswered();
     /* an empty path is not copied from NULL */
     TestSftpEmptyPath();
+    /* a reply held by the peer's window reports WS_WINDOW_FULL */
+    TestSftpServerReplyWindowFull();
+    /* a reply stopped by a rekey reports WS_REKEYING */
+    TestSftpServerReplyRekey();
     #endif
     #if !defined(NO_WOLFSSH_SERVER) && !defined(NO_FILESYSTEM)
     /* FXF_APPEND writes land at EOF regardless of the request offset */
