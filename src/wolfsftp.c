@@ -1628,7 +1628,8 @@ static int wolfSSH_SFTP_RecvRealPath(WOLFSSH* ssh, int reqId, byte* data,
                 "Real Path Error");
         return (ret == WS_SUCCESS) ? WS_BUFFER_E : ret;
     }
-    WMEMCPY(r, str, rSz);
+    if (rSz > 0)
+        WMEMCPY(r, str, rSz);
     r[rSz] = '\0';
     WLOG(WS_LOG_SFTP, "Real Path Request = %s", r);
 
@@ -2102,7 +2103,8 @@ static int GetAndCleanPath(WOLFSSH* ssh,
 
     if (sz >= sizeof r)
         return WS_BUFFER_E;
-    WMEMCPY(r, data, sz);
+    if (sz > 0)
+        WMEMCPY(r, data, sz);
     r[sz] = '\0';
 
     ret = wolfSSH_RealPath(ssh->sftpDefaultPath, r, s, sSz);
