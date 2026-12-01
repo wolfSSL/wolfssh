@@ -6031,7 +6031,8 @@ static void sftp_client_connect(WOLFSSH_CTX** ctx, WOLFSSH** ssh, int port)
  * the wire, which is the desync these loops exist to avoid.
  *
  * wolfSSH_SFTP_Open() and wolfSSH_SFTP_SendWritePacket() keep their state
- * only for these two (src/wolfsftp.c STATE_OPEN_SEND, STATE_OPEN_GETHANDLE,
+ * on any NoticeError() code while sending, but only for these two while
+ * waiting for the reply (src/wolfsftp.c STATE_OPEN_GETHANDLE,
  * STATE_SEND_WRITE_READ_STATUS).  wolfSSH_SFTP_LS() also keeps it on
  * WS_REKEYING. */
 static int sftp_error_keeps_state(int err)
