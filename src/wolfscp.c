@@ -2896,6 +2896,24 @@ static int ScpRecvFileOpen(WOLFSSH* ssh, const char* name, WFILE** fp)
 }
 #endif /* !WOLFSSL_NUCLEUS */
 
+#ifdef WOLFSSL_NUCLEUS
+/* Builds the cleaned basePath/fileName into out, WOLFSSH_MAX_FILENAME bytes.
+ * Fails rather than drop a name that does not fit. */
+static int ScpRecvNucleusPath(WOLFSSH* ssh, char* out, const char* basePath,
+        const char* fileName)
+{
+    out[0] = '\0';
+    if (fileName == NULL ||
+            WSTRNCAT(out, basePath, WOLFSSH_MAX_FILENAME) == NULL ||
+            WSTRNCAT(out, "/", WOLFSSH_MAX_FILENAME) == NULL ||
+            WSTRNCAT(out, fileName, WOLFSSH_MAX_FILENAME) == NULL ||
+            wolfSSH_CleanPath(ssh, out, WOLFSSH_MAX_FILENAME) < 0) {
+        return WS_BUFFER_E;
+    }
+    return WS_SUCCESS;
+}
+#endif /* WOLFSSL_NUCLEUS */
+
 
 /* Default SCP receive callback, called by wolfSSH when application has called
  * wolfSSH_accept() and a new SCP request has been received for an incoming
@@ -3047,11 +3065,9 @@ int wsScpRecvCallback(WOLFSSH* ssh, int state, const char* basePath,
             /* open file */
         #ifdef WOLFSSL_NUCLEUS
             /* use absolute path */
-            WSTRNCAT(abslut, (char*)basePath, WOLFSSH_MAX_FILENAME);
-            WSTRNCAT(abslut, "/", WOLFSSH_MAX_FILENAME);
-            WSTRNCAT(abslut, fileName, WOLFSSH_MAX_FILENAME);
-            wolfSSH_CleanPath(ssh, abslut, WOLFSSH_MAX_FILENAME);
-            if (WFOPEN(ssh->fs, &fp, abslut, "wb") != 0) {
+            if (ScpRecvNucleusPath(ssh, abslut, basePath, fileName)
+                    != WS_SUCCESS ||
+                    WFOPEN(ssh->fs, &fp, abslut, "wb") != 0) {
         #else
             if (ScpRecvFileOpen(ssh, fileName, &fp) != WS_SUCCESS) {
         #endif
@@ -3164,11 +3180,19 @@ int wsScpRecvCallback(WOLFSSH* ssh, int state, const char* basePath,
             if (WSTRLEN(fileName) > 0) {
                 /* try to create new directory */
             #ifdef WOLFSSL_NUCLEUS
-                /* get absolute path */
-                WSTRNCAT(abslut, (char*)basePath, WOLFSSH_MAX_FILENAME);
-                WSTRNCAT(abslut, "/", WOLFSSH_MAX_FILENAME);
-                WSTRNCAT(abslut, fileName, WOLFSSH_MAX_FILENAME);
-                wolfSSH_CleanPath(ssh, abslut, WOLFSSH_MAX_FILENAME);
+                /* get absolute path; a name that does not fit must not
+                 * leave scpDirDepth counting a level basePath lacks, and
+                 * END_DIR needs room to append "/.." */
+                if (ScpRecvNucleusPath(ssh, abslut, basePath, fileName)
+                        != WS_SUCCESS ||
+                        WSTRLEN(abslut) + sizeof("/..") >
+                            WOLFSSH_MAX_FILENAME - 1) {
+                    WLOG(WS_LOG_ERROR,
+                        "scp: directory path too long, abort");
+                    wolfSSH_SetScpErrorMsg(ssh, "unable to enter directory");
+                    ret = WS_SCP_ABORT;
+                    break;
+                }
                 if (WMKDIR(ssh->fs, abslut, fileMode) != 0) {
                     /* check if directory already exists */
                     if (NU_Make_Dir(abslut) != NUF_EXIST) {
@@ -3180,10 +3204,8 @@ int wsScpRecvCallback(WOLFSSH* ssh, int state, const char* basePath,
 
                     }
                 }
-                /* cd into directory */
-                WSTRNCAT((char*)basePath, "/", WOLFSSH_MAX_FILENAME);
-                WSTRNCAT((char*)basePath, fileName, WOLFSSH_MAX_FILENAME);
-                wolfSSH_CleanPath(ssh, (char*)basePath, WOLFSSH_MAX_FILENAME);
+                /* cd into directory: abslut is the cleaned new basePath */
+                WSTRNCPY((char*)basePath, abslut, WOLFSSH_MAX_FILENAME);
                 ssh->scpDirDepth++;
             #else
                 err = ScpRecvDirEnter(ssh, fileName, fileMode);
@@ -3214,9 +3236,17 @@ int wsScpRecvCallback(WOLFSSH* ssh, int state, const char* basePath,
 
             /* cd out of directory */
         #ifdef WOLFSSL_NUCLEUS
-                WSTRNCAT((char*)basePath, "/..", WOLFSSH_MAX_FILENAME - 1);
-                wolfSSH_CleanPath(ssh, (char*)basePath, WOLFSSH_MAX_FILENAME);
+            if (WSTRNCAT((char*)basePath, "/..", WOLFSSH_MAX_FILENAME - 1)
+                    == NULL ||
+                    wolfSSH_CleanPath(ssh, (char*)basePath,
+                        WOLFSSH_MAX_FILENAME) < 0) {
+                WLOG(WS_LOG_ERROR, "scp: unable to leave directory, abort");
+                wolfSSH_SetScpErrorMsg(ssh, "unable to leave directory");
+                ret = WS_SCP_ABORT;
+            }
+            else {
                 ssh->scpDirDepth--;
+            }
         #else
             err = ScpRecvDirLeave(ssh);
             if (err != WS_SUCCESS) {
