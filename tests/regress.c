@@ -9977,6 +9977,36 @@ static void TestAcceptDivertMatchesScpCommandToken(void)
     }
 }
 
+
+/* Zero-length channel data is well-formed but carries no SCP record. The
+ * record read must wait for the newline rather than report the empty read
+ * as a record, which the sink would dispatch on a stale or zero (C) type. */
+static void TestScpZeroLengthDataIsNoRecord(void)
+{
+    ChannelOpenHarness harness;
+    WOLFSSH_CHANNEL* channel;
+    byte in[128];
+    word32 inSz;
+
+    InitChannelOpenHarness(&harness, NULL, 0);
+    channel = SeedUnconfirmedChannel(&harness);
+    AssertIntEQ(ChannelUpdatePeer(channel, 5, 1024, 1024), WS_SUCCESS);
+    channel->openConfirmed = 1;
+
+    inSz = BuildChannelDataPacket(channel->channel, "", in, sizeof(in));
+    inSz += BuildChannelDataPacket(channel->channel, "D0755 0 sub\n",
+            in + inSz, sizeof(in) - inSz);
+    RepointHarnessInput(&harness, in, inSz);
+
+    AssertIntEQ(ReceiveScpMessage(harness.ssh), WS_SUCCESS);
+    AssertIntEQ(harness.ssh->scpMsgType, WOLFSSH_SCP_MSG_DIR);
+    AssertNotNull(harness.ssh->scpFileName);
+    AssertStrEQ(harness.ssh->scpFileName, "sub");
+    AssertIntEQ(harness.ssh->scpRecvMsgSz, 0);
+
+    FreeChannelOpenHarness(&harness);
+}
+
 #endif /* WOLFSSH_SCP */
 
 /* The grant an application reads through the public accessor is the one the
@@ -25465,6 +25495,7 @@ int main(int argc, char** argv)
     TestAcceptDivertMatchesScpCommandToken();
     TestAcceptDivertNeedsScpGrant();
     TestAcceptDivertNeedsScpGrantAlone();
+    TestScpZeroLengthDataIsNoRecord();
 #endif
     TestSecondSessionChannelRejected();
     TestUsernameChangeDisconnects();

@@ -1982,12 +1982,13 @@ int ReceiveScpMessage(WOLFSSH* ssh)
         if (wolfSSH_stream_peek(ssh, NULL, 1) > 0) {
             sz = wolfSSH_stream_read(ssh, buf + ssh->scpRecvMsgSz,
                     DEFAULT_SCP_MSG_SZ - ssh->scpRecvMsgSz);
-            /* match the WS_CHAN_RXD branch below: return on a non-positive
-             * read so a hypothetical zero cannot re-loop this peek path */
-            if (sz <= 0)
+            if (sz < 0)
                 return sz;
-            ssh->scpRecvMsgSz += sz;
-            continue;
+            if (sz > 0) {
+                ssh->scpRecvMsgSz += sz;
+                continue;
+            }
+            /* a zero read is no record; poll below rather than re-peek */
         }
 
         err = wolfSSH_worker(ssh, &lastChannel);
@@ -1999,7 +2000,9 @@ int ReceiveScpMessage(WOLFSSH* ssh)
                     sz = wolfSSH_ChannelIdRead(ssh, lastChannel,
                         buf + ssh->scpRecvMsgSz,
                         DEFAULT_SCP_MSG_SZ - ssh->scpRecvMsgSz);
-                    if (sz <= 0) {
+                    /* zero-length channel data reads 0, which is no record:
+                     * keep reading until the newline */
+                    if (sz < 0) {
                         return sz;
                     }
                     ssh->scpRecvMsgSz += sz;
