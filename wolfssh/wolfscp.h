@@ -147,7 +147,11 @@ typedef int (*WS_CallbackScpRecv)(WOLFSSH* ssh, int state,
  *
  * WS_SCP_ABORT, or any other negative error, sends the message as an error
  * record, and that code becomes the session error. Mid-file the transfer is
- * dropped instead. */
+ * dropped instead.
+ *
+ * A name holding a newline would split its record, so the library ends the
+ * transfer with an error record rather than send it; the default callback
+ * skips such an entry instead. */
 typedef int (*WS_CallbackScpSend)(WOLFSSH* ssh, int state,
                                   const char* peerRequest, char* fileName,
                                   word32 fileNameSz, word64* mTime,

@@ -735,6 +735,18 @@ int DoScpSource(WOLFSSH* ssh)
                         ssh->scpFileBufferSz - ssh->scpBufferedSz,
                         wolfSSH_GetScpSendCtx(ssh));
 
+                /* a newline ends the C or D record early, and the peer reads
+                 * the rest of the name as further records */
+                if (!ssh->scpFileHeaderSent && ssh->scpFileName != NULL &&
+                        (ssh->scpConfirm == WS_SCP_ENTER_DIR ||
+                         ssh->scpConfirm >= 0) &&
+                        WSTRCHR(ssh->scpFileName, '\n') != NULL) {
+                    WLOG(WS_LOG_ERROR, "scp: file name contains a newline");
+                    wolfSSH_SetScpErrorMsg(ssh,
+                            "file name contains a newline");
+                    ssh->scpConfirm = WS_SCP_ABORT;
+                }
+
                 if (ssh->scpConfirm == WS_SCP_ENTER_DIR) {
                     ssh->scpState = SCP_SEND_ENTER_DIRECTORY;
                     continue;
@@ -3273,12 +3285,13 @@ int wsScpRecvCallback(WOLFSSH* ssh, int state, const char* basePath,
     return ret;
 }
 
-/* Sets "scp: <path>: <reason>" for the peer, path cut to fit. Returns
- * WS_SCP_CONTINUE, or WS_SCP_ABORT on failure. */
+/* Sets "scp: <path>: <reason>" for the peer, path cut to fit and control
+ * bytes shown as '?'. Returns WS_SCP_CONTINUE, or WS_SCP_ABORT on failure. */
 static int ScpSetSkipMsg(WOLFSSH* ssh, const char* path, const char* reason)
 {
     char msg[DEFAULT_SCP_MSG_SZ - SCP_MIN_CONFIRM_SZ];
     int pathSz;
+    int i;
 
     WLOG(WS_LOG_DEBUG, "scp: skipping %s, %s", path, reason);
     /* room left for the path */
@@ -3286,6 +3299,11 @@ static int ScpSetSkipMsg(WOLFSSH* ssh, const char* path, const char* reason)
     if (pathSz < 0)
         pathSz = 0;
     WSNPRINTF(msg, sizeof(msg), "scp: %.*s: %s", pathSz, path, reason);
+    /* the warning is a newline-ended record too */
+    for (i = 0; msg[i] != '\0'; i++) {
+        if ((byte)msg[i] < 0x20 || (byte)msg[i] == 0x7F)
+            msg[i] = '?';
+    }
 
     return (wolfSSH_SetScpErrorMsg(ssh, msg) == WS_SUCCESS) ?
             WS_SCP_CONTINUE : WS_SCP_ABORT;
@@ -3723,7 +3741,8 @@ static int ScpFileIsFile(ScpSendCtx* ctx)
  *         WS_NEXT_ERROR when next call to the function will cause an error
  *         WS_SUCCESS when successfully opening a file
  *         WS_SCP_CONTINUE when skipped with a warning: not a file or
- *         directory, or too large for the SCP header
+ *         directory, too large for the SCP header, or a name holding a
+ *         newline
  */
 static int ScpProcessEntry(WOLFSSH* ssh, char* fileName, word64* mTime,
         word64* aTime, int* fileMode, word32* totalFileSz, byte* buf,
@@ -3796,6 +3815,12 @@ static int ScpProcessEntry(WOLFSSH* ssh, char* fileName, word64* mTime,
                 ret = WS_SCP_ABORT;
             }
         #endif /* WOLFSSH_HAVE_SYMLINK */
+            /* a newline ends the C or D record early, and the peer reads the
+             * rest of the name as further records */
+            if (ret == WS_SUCCESS && WSTRCHR(fileName, '\n') != NULL) {
+                ret = ScpSetSkipMsg(ssh, filePath,
+                        "file name contains a newline");
+            }
 
             if (ret == WS_SUCCESS) {
                 ret = GetFileStats(ssh->fs, sendCtx, filePath, mTime, aTime, fileMode);
@@ -3871,7 +3896,8 @@ static int ScpProcessEntry(WOLFSSH* ssh, char* fileName, word64* mTime,
         /* WS_SCP_ABORT entries (e.g. a rejected symlink) were already logged at
          * their source, so only the generic, unexpected-error case is noted
          * here to avoid a misleading second log line. */
-        if (ret != WS_NEXT_ERROR && ret != WS_SCP_ABORT) {
+        if (ret != WS_NEXT_ERROR && ret != WS_SCP_ABORT &&
+                ret != WS_SCP_CONTINUE) {
             WLOG(WS_LOG_ERROR, "scp: ret does not equal WS_NEXT_ERROR, abort");
             ret = WS_SCP_ABORT;
         }
@@ -3957,8 +3983,9 @@ static int ScpProcessEntry(WOLFSSH* ssh, char* fileName, word64* mTime,
  *                                   is complete.
  *     WS_SCP_CONTINUE             - entry skipped with a warning (see
  *                                   WS_CallbackScpSend); returned for
- *                                   special files and files of 4 GiB
- *                                   or more
+ *                                   special files, files of 4 GiB
+ *                                   or more, and names holding a
+ *                                   newline
  *     WS_SCP_ABORT                - abort file transfer request
  *     WS_BAD_FILE_E               - local file open error hit
  *
@@ -4064,6 +4091,11 @@ int wsScpSendCallback(WOLFSSH* ssh, int state, const char* peerRequest,
 
             if (ret == WS_SUCCESS)
                 ret = ExtractFileName(peerRequest, fileName, fileNameSz);
+
+            if (ret == WS_SUCCESS && WSTRCHR(fileName, '\n') != NULL) {
+                ret = ScpSetSkipMsg(ssh, peerRequest,
+                        "file name contains a newline");
+            }
 
             if (ret == WS_SUCCESS) {
                 if (sendCtx != NULL && sendCtx->fp != NULL) {
