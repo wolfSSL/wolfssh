@@ -10007,6 +10007,75 @@ static void TestScpZeroLengthDataIsNoRecord(void)
     FreeChannelOpenHarness(&harness);
 }
 
+
+/* Where needle first appears in buf, or NULL. */
+static const byte* MemFind(const byte* buf, word32 bufSz, const byte* needle,
+        word32 needleSz)
+{
+    word32 i;
+
+    for (i = 0; needleSz <= bufSz && i <= bufSz - needleSz; i++) {
+        if (WMEMCMP(buf + i, needle, needleSz) == 0)
+            return buf + i;
+    }
+
+    return NULL;
+}
+
+/* An application send callback that names a file with a newline. */
+static int ScpSendNewlineNameCb(WOLFSSH* ssh, int state, const char* peerRequest,
+        char* fileName, word32 fileNameSz, word64* mTime, word64* aTime,
+        int* fileMode, word32 fileOffset, word32* totalFileSz, byte* buf,
+        word32 bufSz, void* ctx)
+{
+    (void)ssh; (void)state; (void)peerRequest; (void)mTime; (void)aTime;
+    (void)fileOffset; (void)ctx;
+
+    WSTRNCPY(fileName, "a\nC0644 1 x", fileNameSz);
+    *fileMode = 0644;
+    *totalFileSz = 1;
+    if (bufSz < 1)
+        return WS_SCP_ABORT;
+    buf[0] = 'x';
+    return 1;
+}
+
+/* Whatever the send callback, a name holding a newline never goes out in a
+ * C record: the transfer stops with an error record instead. */
+static void TestScpSourceRefusesNewlineName(void)
+{
+    ChannelOpenHarness harness;
+    WOLFSSH_CHANNEL* channel;
+    const char* reason = "file name contains a newline";
+    byte payload[16];
+    byte in[64];
+    word32 idx;
+    word32 inSz;
+
+    InitChannelOpenHarness(&harness, NULL, 0);
+    wolfSSH_SetScpSend(harness.ctx, ScpSendNewlineNameCb);
+    channel = SeedUnconfirmedChannel(&harness);
+    AssertIntEQ(ChannelUpdatePeer(channel, 5, 1024, 1024), WS_SUCCESS);
+    channel->openConfirmed = 1;
+    harness.ssh->scpState = SCP_SOURCE_INIT;
+    harness.ssh->scpRequestType = WOLFSSH_SCP_SINGLE_FILE_REQUEST;
+
+    /* the sink's ready byte */
+    idx = AppendUint32(payload, sizeof(payload), 0, channel->channel);
+    idx = AppendStringSz(payload, sizeof(payload), idx, "", 1);
+    inSz = WrapPacket(MSGID_CHANNEL_DATA, payload, idx, in, sizeof(in));
+    RepointHarnessInput(&harness, in, inSz);
+
+    AssertIntEQ(wolfSSH_TestDoScpSource(harness.ssh), WS_FATAL_ERROR);
+    AssertIntEQ(harness.ssh->scpFileHeaderSent, 0);
+    AssertNotNull(MemFind(harness.io.out, harness.io.outSz,
+            (const byte*)reason, (word32)WSTRLEN(reason)));
+    AssertNull(MemFind(harness.io.out, harness.io.outSz,
+            (const byte*)"C0644", 5));
+
+    FreeChannelOpenHarness(&harness);
+}
+
 #endif /* WOLFSSH_SCP */
 
 /* The grant an application reads through the public accessor is the one the
@@ -25496,6 +25565,7 @@ int main(int argc, char** argv)
     TestAcceptDivertNeedsScpGrant();
     TestAcceptDivertNeedsScpGrantAlone();
     TestScpZeroLengthDataIsNoRecord();
+    TestScpSourceRefusesNewlineName();
 #endif
     TestSecondSessionChannelRejected();
     TestUsernameChangeDisconnects();
