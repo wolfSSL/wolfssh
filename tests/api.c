@@ -3605,6 +3605,117 @@ static void test_wolfSSH_SCP_SendRecursiveSkipFifo(void)
     WRMDIR(NULL, dirPath);
 }
 
+/* A send skips a file or directory whose name holds a newline, which would
+ * split its C or D record, whether it is a recursive entry or a single file.
+ * A directory is not descended into, and the warning
+ * carries no newline of its own. */
+static void test_wolfSSH_SCP_SendRecursiveSkipNewline(void)
+{
+    WOLFSSH_CTX* ctx = NULL;
+    WOLFSSH*     ssh = NULL;
+    ScpSendCtx   sendCtx;
+    char   fileName[DEFAULT_SCP_FILE_NAME_SZ];
+    char   filePath[DEFAULT_SCP_FILE_NAME_SZ];
+    char   badPath[DEFAULT_SCP_FILE_NAME_SZ];
+    char   badDir[DEFAULT_SCP_FILE_NAME_SZ];
+    char   fileWarn[DEFAULT_SCP_FILE_NAME_SZ + 40];
+    char   dirWarn[DEFAULT_SCP_FILE_NAME_SZ + 40];
+    char   entryName[] = "b.txt";
+    char   dirPath[] = "./scp_recur_nl";
+    byte   data[64];
+    byte   buf[256];
+    word64 mTime = 0;
+    word64 aTime = 0;
+    word32 totalSz = 0;
+    word32 i;
+    int    fileMode = 0;
+    int    ret;
+    int    fileWarned = 0;
+    int    dirWarned = 0;
+    int    sent = 0;
+
+    for (i = 0; i < (word32)sizeof(data); i++)
+        data[i] = (byte)((i * 3 + 7) & 0xff);
+
+    WSNPRINTF(filePath, sizeof(filePath), "%s/%s", dirPath, entryName);
+    WSNPRINTF(badPath, sizeof(badPath), "%s/a\nE\nE", dirPath);
+    WSNPRINTF(badDir, sizeof(badDir), "%s/d\nE", dirPath);
+    WSNPRINTF(fileWarn, sizeof(fileWarn),
+            "scp: %s/a?E?E: file name contains a newline\n", dirPath);
+    WSNPRINTF(dirWarn, sizeof(dirWarn),
+            "scp: %s/d?E: file name contains a newline\n", dirPath);
+
+    WREMOVE(NULL, filePath);
+    WREMOVE(NULL, badPath);
+    WRMDIR(NULL, badDir);
+    WRMDIR(NULL, dirPath);
+
+    AssertIntEQ(WMKDIR(NULL, dirPath, 0700), 0);
+    AssertIntEQ(WMKDIR(NULL, badDir, 0700), 0);
+    AssertIntEQ(scpStageRecurFile(badPath, data, sizeof(data)), 0);
+    AssertIntEQ(scpStageRecurFile(filePath, data, sizeof(data)), 0);
+
+    AssertNotNull(ctx = wolfSSH_CTX_new(WOLFSSH_ENDPOINT_SERVER, NULL));
+    AssertNotNull(ssh = wolfSSH_new(ctx));
+    WMEMSET(&sendCtx, 0, sizeof(sendCtx));
+    WMEMSET(fileName, 0, sizeof(fileName));
+
+    AssertIntEQ(wsScpSendCallback(ssh, WOLFSSH_SCP_RECURSIVE_REQUEST,
+            dirPath, fileName, (word32)sizeof(fileName), &mTime, &aTime,
+            &fileMode, 0, &totalSz, buf, (word32)sizeof(buf), &sendCtx),
+            WS_SCP_ENTER_DIR);
+
+    /* in listing order: both bad names warn, only the good file is sent, and
+     * the bad directory is never entered */
+    for (i = 0; i < 3; i++) {
+        ret = wsScpSendCallback(ssh, WOLFSSH_SCP_RECURSIVE_REQUEST,
+                dirPath, fileName, (word32)sizeof(fileName), &mTime, &aTime,
+                &fileMode, 0, &totalSz, buf, (word32)sizeof(buf), &sendCtx);
+        if (ret == WS_SCP_CONTINUE) {
+            AssertNotNull(ssh->scpConfirmMsg);
+            if (WSTRCMP(ssh->scpConfirmMsg + 1, fileWarn) == 0)
+                fileWarned++;
+            else {
+                AssertStrEQ(ssh->scpConfirmMsg + 1, dirWarn);
+                dirWarned++;
+            }
+        }
+        else {
+            AssertIntEQ(ret, (int)sizeof(data));
+            AssertStrEQ(fileName, entryName);
+            AssertIntEQ(totalSz, (word32)sizeof(data));
+            sent++;
+        }
+    }
+    AssertIntEQ(fileWarned, 1);
+    AssertIntEQ(dirWarned, 1);
+    AssertIntEQ(sent, 1);
+
+    AssertIntEQ(wsScpSendCallback(ssh, WOLFSSH_SCP_RECURSIVE_REQUEST,
+            dirPath, fileName, (word32)sizeof(fileName), &mTime, &aTime,
+            &fileMode, 0, &totalSz, buf, (word32)sizeof(buf), &sendCtx),
+            WS_SCP_EXIT_DIR_FINAL);
+    AssertNull(sendCtx.currentDir);
+
+    /* the same name asked for as a single file */
+    WMEMSET(&sendCtx, 0, sizeof(sendCtx));
+    AssertIntEQ(wsScpSendCallback(ssh, WOLFSSH_SCP_SINGLE_FILE_REQUEST,
+            badPath, fileName, (word32)sizeof(fileName), &mTime, &aTime,
+            &fileMode, 0, &totalSz, buf, (word32)sizeof(buf), &sendCtx),
+            WS_SCP_CONTINUE);
+    AssertNull(sendCtx.fp);
+    AssertNotNull(ssh->scpConfirmMsg);
+    AssertStrEQ(ssh->scpConfirmMsg + 1, fileWarn);
+
+    wolfSSH_free(ssh);
+    wolfSSH_CTX_free(ctx);
+
+    WREMOVE(NULL, filePath);
+    WREMOVE(NULL, badPath);
+    WRMDIR(NULL, badDir);
+    WRMDIR(NULL, dirPath);
+}
+
 #ifdef WOLFSSH_HAVE_SYMLINK
 /* A single-file FIFO request is skipped with a warning, without blocking. */
 static void test_wolfSSH_SCP_SendSingleFifo(void)
@@ -3757,6 +3868,7 @@ static void test_wolfSSH_SCP_SendLargeFile(void)
 }
 #else
 static void test_wolfSSH_SCP_SendRecursiveSkipFifo(void) { ; }
+static void test_wolfSSH_SCP_SendRecursiveSkipNewline(void) { ; }
 static void test_wolfSSH_SCP_SendSingleFifo(void) { ; }
 static void test_wolfSSH_SCP_SendLargeFile(void) { ; }
 #endif
@@ -11986,6 +12098,7 @@ int wolfSSH_ApiTest(int argc, char** argv)
     test_wolfSSH_SCP_SendSymlinkReject();
     test_wolfSSH_SCP_SendRecursiveEntry();
     test_wolfSSH_SCP_SendRecursiveSkipFifo();
+    test_wolfSSH_SCP_SendRecursiveSkipNewline();
     test_wolfSSH_SCP_SendSingleFifo();
     test_wolfSSH_SCP_SendLargeFile();
     test_wolfSSH_SCP_ReKey();
