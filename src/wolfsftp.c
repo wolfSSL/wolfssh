@@ -679,9 +679,11 @@ static int wolfSSH_SFTP_buffer_send(WOLFSSH* ssh, WS_SFTP_BUFFER* buffer)
  *      report the full dataSz while leaving the bytes buffered and returning
  *      WS_WANT_WRITE under socket back-pressure, so idx == sz alone is not
  *      enough.
- * Returns WS_SUCCESS when the request is fully sent. Otherwise sets
- * ssh->error = WS_WANT_WRITE and returns WS_WANT_WRITE so the caller can
- * preserve its state/buffer and resume on the next call. */
+ * Returns WS_SUCCESS when the request is fully sent. Otherwise sets ssh->error
+ * to the reason and returns it, so the caller can preserve its state/buffer
+ * and resume on the next call: WS_REKEYING or WS_WINDOW_FULL when a rekey or
+ * the peer's window stopped the send with nothing queued, else
+ * WS_WANT_WRITE. */
 static int wolfSSH_SFTP_buffer_send_finish(WOLFSSH* ssh,
         WS_SFTP_BUFFER* buffer)
 {
@@ -690,6 +692,17 @@ static int wolfSSH_SFTP_buffer_send_finish(WOLFSSH* ssh,
     }
 
     if (wolfSSH_SFTP_buffer_idx(buffer) < wolfSSH_SFTP_buffer_size(buffer)) {
+        if (!wolfSSH_OutputPending(ssh)) {
+            if (ssh->isKeying) {
+                ssh->error = WS_REKEYING;
+                return WS_REKEYING;
+            }
+            if (ssh->channelList != NULL
+                    && ssh->channelList->peerWindowSz == 0) {
+                ssh->error = WS_WINDOW_FULL;
+                return WS_WINDOW_FULL;
+            }
+        }
         ssh->error = WS_WANT_WRITE;
         return WS_WANT_WRITE;
     }
@@ -2161,21 +2174,10 @@ int wolfSSH_SFTP_read(WOLFSSH* ssh)
                 }
                 /* Resume if the request is only partially sent or is still
                  * queued in the SSH output buffer waiting to be flushed. */
-                if (wolfSSH_SFTP_buffer_send_finish(ssh, &state->buffer)
-                        != WS_SUCCESS) {
-                    if (!wolfSSH_OutputPending(ssh)) {
-                        if (ssh->isKeying) {
-                            ssh->error = WS_REKEYING;
-                            return WS_REKEYING;
-                        }
-                        if (ssh->channelList != NULL
-                                && ssh->channelList->peerWindowSz == 0) {
-                            ssh->error = WS_WINDOW_FULL;
-                        }
-                    }
-                    return WS_FATAL_ERROR;
+                ret = wolfSSH_SFTP_buffer_send_finish(ssh, &state->buffer);
+                if (ret != WS_SUCCESS) {
+                    return (ret == WS_REKEYING) ? WS_REKEYING : WS_FATAL_ERROR;
                 }
-                ret = WS_SUCCESS;
                 state->toSend = 0;
             }
             wolfSSH_SFTP_ClearState(ssh, STATE_ID_RECV);
@@ -8379,7 +8381,7 @@ int wolfSSH_SFTP_CHMOD(WOLFSSH* ssh, char* n, char* oct)
 
         case STATE_CHMOD_SEND:
             ret = wolfSSH_SFTP_SetSTAT(ssh, n, &state->atr);
-            if (ssh->error == WS_WANT_READ || ssh->error == WS_WANT_WRITE) {
+            if (ret != WS_SUCCESS && NoticeError(ssh)) {
                 return ret;
             }
             break;
@@ -8837,8 +8839,7 @@ int wolfSSH_SFTP_Open(WOLFSSH* ssh, char* dir, word32 reason,
                 /* send header and type specific data */
                 ret = wolfSSH_SFTP_buffer_send(ssh, &openState->buffer);
                 if (ret < 0) {
-                    if (ssh->error == WS_WANT_READ ||
-                            ssh->error == WS_WANT_WRITE)
+                    if (NoticeError(ssh))
                         return WS_FATAL_ERROR;
                     else {
                         openState->state = STATE_OPEN_CLEANUP;
@@ -10058,8 +10059,7 @@ int wolfSSH_SFTP_Rename(WOLFSSH* ssh, const char* old, const char* nw)
                 /* send header and type specific data */
                 ret = wolfSSH_SFTP_buffer_send(ssh, &state->buffer);
                 if (ret < 0) {
-                    if (ssh->error == WS_WANT_READ ||
-                            ssh->error == WS_WANT_WRITE) {
+                    if (NoticeError(ssh)) {
                         return WS_FATAL_ERROR;
                     }
                     state->state = STATE_RENAME_CLEANUP;
@@ -11010,8 +11010,7 @@ int wolfSSH_SFTP_Put(WOLFSSH* ssh, char* from, char* to, byte resume,
                 ret = wolfSSH_SFTP_Open(ssh, to, openFlags, NULL,
                             state->handle, &state->handleSz);
                 if (ret != WS_SUCCESS) {
-                    if (ssh->error == WS_WANT_READ ||
-                            ssh->error == WS_WANT_WRITE) {
+                    if (NoticeError(ssh)) {
                         return WS_FATAL_ERROR;
                     }
                     WLOG(WS_LOG_SFTP, "Error getting handle");

@@ -6084,9 +6084,11 @@ static void sftp_client_connect(WOLFSSH_CTX** ctx, WOLFSSH** ssh, int port)
  * the wire, which is the desync these loops exist to avoid.
  *
  * wolfSSH_SFTP_Open() and wolfSSH_SFTP_SendWritePacket() keep their state
- * only for these two (src/wolfsftp.c STATE_OPEN_SEND, STATE_OPEN_GETHANDLE,
- * STATE_SEND_WRITE_READ_STATUS).  wolfSSH_SFTP_LS() also keeps it on
- * WS_REKEYING. */
+ * on any NoticeError() code while sending, but only for these two while
+ * waiting for the reply (src/wolfsftp.c STATE_OPEN_GETHANDLE,
+ * STATE_SEND_WRITE_READ_STATUS).  Their loops retry on sftp_error_is_notice()
+ * so a request held by the peer window or a rekey resumes.
+ * wolfSSH_SFTP_LS() also keeps it on WS_REKEYING. */
 static int sftp_error_keeps_state(int err)
 {
     return err == WS_WANT_READ || err == WS_WANT_WRITE;
@@ -6238,7 +6240,7 @@ static void test_wolfSSH_SFTP_SendReadPacket(void)
                 break;
             }
             rdErr = wolfSSH_get_error(ssh);
-            if (!sftp_error_keeps_state(rdErr)) {
+            if (!sftp_error_is_notice(rdErr)) {
                 break; /* create failed */
             }
         }
@@ -6260,7 +6262,7 @@ static void test_wolfSSH_SFTP_SendReadPacket(void)
                 continue;
             }
             rdErr = wolfSSH_get_error(ssh);
-            if (!sftp_error_keeps_state(rdErr)) {
+            if (!sftp_error_is_notice(rdErr)) {
                 break; /* unexpected error */
             }
         }
@@ -7849,7 +7851,7 @@ static int sftpPutStageRemote(WOLFSSH* ssh, char* name, byte* buf, word32 sz)
                 WOLFSSH_FXF_WRITE | WOLFSSH_FXF_CREAT | WOLFSSH_FXF_TRUNC,
                 NULL, handle, &handleSz);
         if (ret == WS_SUCCESS ||
-                !sftp_error_keeps_state(wolfSSH_get_error(ssh))) {
+                !sftp_error_is_notice(wolfSSH_get_error(ssh))) {
             break;
         }
     }
@@ -7866,7 +7868,7 @@ static int sftpPutStageRemote(WOLFSSH* ssh, char* name, byte* buf, word32 sz)
             wrote += (word32)sent;
             continue;
         }
-        if (!sftp_error_keeps_state(wolfSSH_get_error(ssh))) {
+        if (!sftp_error_is_notice(wolfSSH_get_error(ssh))) {
             break;
         }
     }

@@ -634,7 +634,8 @@ static int doCmds(func_args* args)
                             WOLFSSH_FXF_TRUNC, &atr, handle, &handleSz);
                     err = wolfSSH_get_error(ssh);
                 } while ((err == WS_WANT_READ || err == WS_WANT_WRITE ||
-                            err == WS_REKEYING) && ret != WS_SUCCESS);
+                            err == WS_REKEYING || err == WS_WINDOW_FULL) &&
+                            ret != WS_SUCCESS);
                 openRet = ret;
             }
             if (openRet == WS_SUCCESS) {
@@ -692,6 +693,12 @@ static int doCmds(func_args* args)
             }
 
             do {
+                while (ret == WS_REKEYING || ssh->error == WS_REKEYING) {
+                    ret = wolfSSH_worker(ssh, NULL);
+                    if (ret != WS_SUCCESS && ret == WS_FATAL_ERROR) {
+                        ret = wolfSSH_get_error(ssh);
+                    }
+                }
                 err = WS_SUCCESS;
                 if ((ret = wolfSSH_SFTP_MKDIR(ssh, pt, NULL)) != WS_SUCCESS) {
                     err = wolfSSH_get_error(ssh);
@@ -701,14 +708,16 @@ static int doCmds(func_args* args)
                             return -1;
                         }
                     }
-                    else if (err != WS_WANT_READ && err != WS_WANT_WRITE) {
+                    else if (err != WS_WANT_READ && err != WS_WANT_WRITE &&
+                            err != WS_REKEYING && err != WS_WINDOW_FULL) {
                         if (SFTP_FPUTS(args, "Error writing directory\n") < 0) {
                             err_msg("fputs error");
                             return -1;
                         }
                     }
                 }
-            } while ((err == WS_WANT_READ || err == WS_WANT_WRITE)
+            } while ((err == WS_WANT_READ || err == WS_WANT_WRITE ||
+                        err == WS_REKEYING || err == WS_WINDOW_FULL)
                         && ret != WS_SUCCESS);
             WFREE(f, NULL, DYNAMIC_TYPE_TMP_BUFFER);
             continue;
@@ -795,7 +804,8 @@ static int doCmds(func_args* args)
                     ret = wolfSSH_get_error(ssh);
                 }
             } while (ret == WS_WANT_READ || ret == WS_WANT_WRITE ||
-                    ret == WS_CHAN_RXD || ret == WS_REKEYING);
+                    ret == WS_CHAN_RXD || ret == WS_REKEYING ||
+                    ret == WS_WINDOW_FULL);
 
 #ifndef WOLFSSH_NO_TIMESTAMP
             WMEMSET(currentFile, 0, sizeof(currentFile));
@@ -906,7 +916,8 @@ static int doCmds(func_args* args)
                     ret = wolfSSH_get_error(ssh);
                 }
             } while (ret == WS_WANT_READ || ret == WS_WANT_WRITE ||
-                    ret == WS_CHAN_RXD || ret == WS_REKEYING);
+                    ret == WS_CHAN_RXD || ret == WS_REKEYING ||
+                    ret == WS_WINDOW_FULL);
 
 #ifndef WOLFSSH_NO_TIMESTAMP
             WMEMSET(currentFile, 0, sizeof(currentFile));
@@ -1052,7 +1063,8 @@ static int doCmds(func_args* args)
                 ret = wolfSSH_SFTP_CHMOD(ssh, path, mode);
                 err = wolfSSH_get_error(ssh);
             } while ((err == WS_WANT_READ || err == WS_WANT_WRITE ||
-                        err == WS_REKEYING) && ret != WS_SUCCESS);
+                        err == WS_REKEYING || err == WS_WINDOW_FULL) &&
+                        ret != WS_SUCCESS);
             if (ret != WS_SUCCESS) {
                 if (SFTP_FPUTS(args, "Unable to change permissions of ") < 0) {
                     err_msg("fputs error");
@@ -1264,7 +1276,8 @@ static int doCmds(func_args* args)
                     ret = wolfSSH_get_error(ssh);
                 }
             } while (ret == WS_WANT_READ || ret == WS_WANT_WRITE ||
-                    ret == WS_CHAN_RXD || ret == WS_REKEYING);
+                    ret == WS_CHAN_RXD || ret == WS_REKEYING ||
+                    ret == WS_WINDOW_FULL);
             if (ret != WS_SUCCESS) {
                 if (SFTP_FPUTS(args, "Error with rename\n") < 0) {
                     err_msg("fputs error");
