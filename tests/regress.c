@@ -10008,6 +10008,39 @@ static void TestScpZeroLengthDataIsNoRecord(void)
 }
 
 
+/* A worker pass that handles no channel data reports the last receive id,
+ * which can name a channel already closed. A record read after it must not
+ * return that as an error, as E and warning records set no status of their
+ * own. */
+static void TestScpStaleChannelIdIsNoError(void)
+{
+    ChannelOpenHarness harness;
+    WOLFSSH_CHANNEL* channel;
+    byte payload[16];
+    byte in[128];
+    word32 idx;
+    word32 inSz;
+
+    InitChannelOpenHarness(&harness, NULL, 0);
+    channel = SeedUnconfirmedChannel(&harness);
+    AssertIntEQ(ChannelUpdatePeer(channel, 5, 1024, 1024), WS_SUCCESS);
+    channel->openConfirmed = 1;
+    harness.ssh->lastRxId = channel->channel + 1;
+
+    idx = AppendString(payload, sizeof(payload), 0, "");
+    inSz = WrapPacket(MSGID_IGNORE, payload, idx, in, sizeof(in));
+    inSz += BuildChannelDataPacket(channel->channel, "E\n",
+            in + inSz, sizeof(in) - inSz);
+    RepointHarnessInput(&harness, in, inSz);
+
+    AssertIntEQ(ReceiveScpMessage(harness.ssh), WS_SUCCESS);
+    AssertIntEQ(harness.ssh->scpMsgType, WOLFSSH_SCP_MSG_END_DIR);
+    AssertIntEQ(harness.ssh->scpRecvMsgSz, 0);
+
+    FreeChannelOpenHarness(&harness);
+}
+
+
 /* Where needle first appears in buf, or NULL. */
 static const byte* MemFind(const byte* buf, word32 bufSz, const byte* needle,
         word32 needleSz)
@@ -25565,6 +25598,7 @@ int main(int argc, char** argv)
     TestAcceptDivertNeedsScpGrant();
     TestAcceptDivertNeedsScpGrantAlone();
     TestScpZeroLengthDataIsNoRecord();
+    TestScpStaleChannelIdIsNoError();
     TestScpSourceRefusesNewlineName();
 #endif
     TestSecondSessionChannelRejected();
