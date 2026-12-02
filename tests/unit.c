@@ -5585,6 +5585,66 @@ static int test_ScpCmdIsRecursive(void)
 
     return 0;
 }
+
+
+/* A download checks file names only against a plain source path, since the
+ * remote shell can rewrite anything else into names the client cannot
+ * predict. */
+static int test_ScpSetRequestName(void)
+{
+    static const struct {
+        const char* src;
+        const char* name;  /* NULL: no check */
+    } cases[] = {
+        { "/tmp/a.txt",     "a.txt" },
+        { "a.txt",          "a.txt" },
+        { "d-1/v2,x@y=z",   "v2,x@y=z" },
+        { "/tmp/*.txt",     NULL },
+        { "/tmp/a?",        NULL },
+        { "/tmp/{a,b}",     NULL },
+        { "/tmp/a b",       NULL },
+        { "~/a",            NULL },
+        { "$HOME/a",        NULL },
+        { "'a'",            NULL },
+        { "a\\b",           NULL },
+        { "dir/",           NULL },
+        { "/tmp/.",         NULL },
+        { "..",             NULL },
+        { "",               NULL }
+    };
+    WOLFSSH_CTX* ctx;
+    WOLFSSH* ssh;
+    int result = 0;
+    word32 i;
+
+    ctx = wolfSSH_CTX_new(WOLFSSH_ENDPOINT_CLIENT, NULL);
+    if (ctx == NULL)
+        return -4884;
+    ssh = wolfSSH_new(ctx);
+    if (ssh == NULL) {
+        wolfSSH_CTX_free(ctx);
+        return -4884;
+    }
+
+    for (i = 0; result == 0 && i < sizeof(cases) / sizeof(cases[0]); i++) {
+        /* start from a kept name, so a NULL case shows it cleared */
+        if (wolfSSH_TestScpSetRequestName(ssh, "keep") != WS_SUCCESS ||
+                ssh->scpRequestName == NULL)
+            result = -4885;
+        else if (wolfSSH_TestScpSetRequestName(ssh, cases[i].src)
+                != WS_SUCCESS)
+            result = -4885;
+        else if (cases[i].name == NULL && ssh->scpRequestName != NULL)
+            result = -4886;
+        else if (cases[i].name != NULL && (ssh->scpRequestName == NULL ||
+                    WSTRCMP(ssh->scpRequestName, cases[i].name) != 0))
+            result = -4887;
+    }
+
+    wolfSSH_free(ssh);
+    wolfSSH_CTX_free(ctx);
+    return result;
+}
 #endif /* !NO_WOLFSSH_CLIENT */
 #endif /* WOLFSSH_TEST_INTERNAL && WOLFSSH_SCP */
 
@@ -31211,6 +31271,10 @@ int wolfSSH_UnitTest(int argc, char** argv)
     testResult = testResult || (unitResult != 0);
     unitResult = test_ScpCmdIsRecursive();
     printf("ScpCmdIsRecursive: %s (result=%d)\n",
+            (unitResult == 0 ? "SUCCESS" : "FAILED"), unitResult);
+    testResult = testResult || (unitResult != 0);
+    unitResult = test_ScpSetRequestName();
+    printf("ScpSetRequestName: %s (result=%d)\n",
             (unitResult == 0 ? "SUCCESS" : "FAILED"), unitResult);
     testResult = testResult || (unitResult != 0);
 #endif

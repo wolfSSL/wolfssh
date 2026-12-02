@@ -8735,7 +8735,7 @@ static int scpSendZeroFirst(WOLFSSH* ssh, int state, const char* peerRequest,
 
         case WOLFSSH_SCP_SINGLE_FILE_REQUEST:
             /* fill metadata, but hand back zero data bytes on this first call */
-            WSTRNCPY(fileName, "scp_hdr_zero.txt", fileNameSz);
+            WSTRNCPY(fileName, "scp_hdr_src.txt", fileNameSz);
             if (totalFileSz != NULL) *totalFileSz = SCP_REKEY_FILE_SZ;
             if (mTime != NULL)       *mTime = 0;
             if (aTime != NULL)       *aTime = 0;
@@ -9429,7 +9429,7 @@ static int scpSendSkipMidFile(WOLFSSH* ssh, int state, const char* peerRequest,
         case WOLFSSH_SCP_SINGLE_FILE_REQUEST:
             if (bufSz < SCP_REKEY_FILE_SZ / 2)
                 return WS_SCP_ABORT;
-            WSTRNCPY(fileName, "scp_midfile.txt", fileNameSz);
+            WSTRNCPY(fileName, "scp_midskip_src.txt", fileNameSz);
             *totalFileSz = SCP_REKEY_FILE_SZ;
             *mTime = 0;
             *aTime = 0;

@@ -186,7 +186,13 @@ WOLFSSH_API int   wolfSSH_SCP_to(WOLFSSH* ssh, const char* src,
  * wolfSSH_SCP_accept(), and for wolfSSH_SCP_from() the one it sends or one
  * given earlier to wolfSSH_SCP_connect(). In that earlier command only
  * options after the scp word count, and one with no scp word as its own
- * word (scp or .../scp) is taken to carry -r. */
+ * word (scp or .../scp) is taken to carry -r. Without -r, when src is a plain
+ * path (no glob, quote, variable or space), a file record named other than
+ * its last component fails the download; give an earlier command the same
+ * src. Without -r, a target that is not a directory takes every file
+ * record, as with OpenSSH; with -r, a root record that takes its name is the
+ * only record at the top. A peer's scp -d -t, which sends several files,
+ * fails at once when its target is not an existing directory. */
 WOLFSSH_API int   wolfSSH_SCP_from(WOLFSSH* ssh, const char* src,
         const char* dst);
 /* Server side. Drives an SCP transfer on a channel whose "exec scp ..."

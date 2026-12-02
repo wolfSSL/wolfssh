@@ -1980,6 +1980,9 @@ WOLFSSH* SshInit(WOLFSSH* ssh, WOLFSSH_CTX* ctx)
     ssh->scpFileHeaderSent = 0;
     ssh->scpNoProgress   = 0;
     ssh->scpIsRecursive  = 0;
+    ssh->scpTargetIsDir  = 0;
+    ssh->scpRenamedRoot  = 0;
+    ssh->scpRecvDepth    = 0;
     ssh->scpDirection    = WOLFSSH_SCP_DIR_NONE;
     ssh->scpDirDepth     = 0;
     #if !defined(WOLFSSH_SCP_USER_CALLBACKS) && !defined(NO_FILESYSTEM)
@@ -2096,6 +2099,10 @@ void SshResourceFree(WOLFSSH* ssh, void* heap)
         WFREE(ssh->scpBasePathDynamic, heap, DYNTYPE_BUFFER);
         ssh->scpBasePathDynamic = NULL;
         ssh->scpBasePathSz = 0;
+    }
+    if (ssh->scpRequestName) {
+        WFREE(ssh->scpRequestName, heap, DYNTYPE_STRING);
+        ssh->scpRequestName = NULL;
     }
     #if !defined(WOLFSSH_SCP_USER_CALLBACKS) && !defined(NO_FILESYSTEM)
     /* free send-side dir stack from any aborted recursive transfer */
