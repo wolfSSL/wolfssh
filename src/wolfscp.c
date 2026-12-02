@@ -2036,14 +2036,12 @@ int ReceiveScpMessage(WOLFSSH* ssh)
             }
         }
 
-        /* Already at EOF, and the worker had nothing else to report. */
+        /* Already at EOF, and the worker had nothing else to report. The
+         * id can name a channel already closed; that is no error here. */
         if (err == 0) {
             WOLFSSH_CHANNEL* channel;
             channel = wolfSSH_ChannelFind(ssh, lastChannel, WS_CHANNEL_ID_SELF);
-            if (channel == NULL) {
-                ret = WS_INVALID_CHANID;
-            }
-            else if (wolfSSH_ChannelGetEof(channel)) {
+            if (channel != NULL && wolfSSH_ChannelGetEof(channel)) {
                 return WS_EOF;
             }
         }
