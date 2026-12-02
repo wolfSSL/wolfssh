@@ -4318,9 +4318,7 @@ int wsScpSendCallback(WOLFSSH* ssh, int state, const char* peerRequest,
         case WOLFSSH_SCP_RECURSIVE_REQUEST:
 
             if (ScpDirStackIsEmpty(sendCtx)) {
-            #ifdef WOLFSSH_HAVE_SYMLINK
-                word32 rootLen;
-            #endif
+                word32 rootLen = 0;
 
                 /* first request, keep track of request directory.  Reject a
                  * symlink root here (a trailing separator can still follow);
@@ -4331,10 +4329,10 @@ int wsScpSendCallback(WOLFSSH* ssh, int state, const char* peerRequest,
                         "scp: missing recursive root path, abort");
                     ret = WS_SCP_ABORT;
                 }
-            #ifdef WOLFSSH_HAVE_SYMLINK
-                /* lstat() follows the link when the path ends in a separator,
-                 * so check the root with any trailing separators removed */
                 else {
+                    /* the root without trailing separators: lstat() follows
+                     * a link through one, and the D record is named for the
+                     * last component before them */
                     rootLen = (word32)WSTRLEN(peerRequest);
                     while (rootLen > 1 && (peerRequest[rootLen - 1] == '/' ||
                                            peerRequest[rootLen - 1] == '\\'))
@@ -4349,16 +4347,35 @@ int wsScpSendCallback(WOLFSSH* ssh, int state, const char* peerRequest,
                     else {
                         WMEMCPY(filePath, peerRequest, rootLen);
                         filePath[rootLen] = '\0';
-                        if (wIsSymlink(filePath)) {
-                            WLOG(WS_LOG_ERROR,
-                                "scp: refusing recursive root symlink, abort");
-                            wolfSSH_SetScpErrorMsg(ssh,
-                                "unable to open file for reading");
-                            ret = WS_SCP_ABORT;
-                        }
                     }
                 }
+            #ifdef WOLFSSH_HAVE_SYMLINK
+                if (ret == WS_SUCCESS && wIsSymlink(filePath)) {
+                    WLOG(WS_LOG_ERROR,
+                        "scp: refusing recursive root symlink, abort");
+                    wolfSSH_SetScpErrorMsg(ssh,
+                        "unable to open file for reading");
+                    ret = WS_SCP_ABORT;
+                }
             #endif /* WOLFSSH_HAVE_SYMLINK */
+
+                if (ret == WS_SUCCESS) {
+                    /* get directory name from request; a root of "/" has
+                     * none, and an empty D record name fails the peer */
+                    ret = ExtractFileName(filePath, fileName, fileNameSz);
+                    if (ret == WS_SUCCESS && fileName[0] == '\0')
+                        ret = WS_SCP_ABORT;
+                    if (ret != WS_SUCCESS) {
+                        WLOG(WS_LOG_ERROR,
+                             "scp: error extracting directory name, abort");
+                        wolfSSH_SetScpErrorMsg(ssh,
+                            "invalid directory name");
+                    }
+                    else if (WSTRCHR(fileName, '\n') != NULL) {
+                        ret = ScpSetSkipMsg(ssh, filePath,
+                                "file name contains a newline");
+                    }
+                }
 
                 if (ret == WS_SUCCESS) {
                     ret = ScpPushDir(ssh->fs, sendCtx, peerRequest,
@@ -4366,15 +4383,6 @@ int wsScpSendCallback(WOLFSSH* ssh, int state, const char* peerRequest,
                     if (ret != WS_SUCCESS) {
                         WLOG(WS_LOG_ERROR,
                              "scp: error opening base directory, abort");
-                    }
-                }
-
-                if (ret == WS_SUCCESS) {
-                    /* get file name from request */
-                    ret = ExtractFileName(peerRequest, fileName, fileNameSz);
-                    if (ret != WS_SUCCESS) {
-                        WLOG(WS_LOG_ERROR,
-                             "scp: error extracting directory name, abort");
                     }
                 }
 
@@ -4389,7 +4397,7 @@ int wsScpSendCallback(WOLFSSH* ssh, int state, const char* peerRequest,
 
                 if (ret == WS_SUCCESS) {
                     ret = WS_SCP_ENTER_DIR;
-                } else {
+                } else if (ret != WS_SCP_CONTINUE) {
                     ret = WS_SCP_ABORT;
                 }
 
