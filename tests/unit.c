@@ -29371,6 +29371,29 @@ static int test_ScpExtractFileName(void)
     if (ret != WS_SCP_PATH_LEN_E)
         return -912;
 
+    /* a drive prefix is not part of the name; elsewhere ':' is a name byte */
+    WMEMSET(name, 0, sizeof(name));
+    ret = wolfSSH_TestScpExtractFileName("C:", name, sizeof(name));
+#if defined(USE_WINDOWS_API) || defined(WOLFSSL_NUCLEUS)
+    if (ret != WS_SUCCESS || WSTRCMP(name, "") != 0)
+        return -916;
+    WMEMSET(name, 0, sizeof(name));
+    ret = wolfSSH_TestScpExtractFileName("C:\\", name, sizeof(name));
+    if (ret != WS_SUCCESS || WSTRCMP(name, "") != 0)
+        return -916;
+    WMEMSET(name, 0, sizeof(name));
+    ret = wolfSSH_TestScpExtractFileName("C:dir", name, sizeof(name));
+    if (ret != WS_SUCCESS || WSTRCMP(name, "dir") != 0)
+        return -916;
+    WMEMSET(name, 0, sizeof(name));
+    ret = wolfSSH_TestScpExtractFileName("C:\\a\\dir", name, sizeof(name));
+    if (ret != WS_SUCCESS || WSTRCMP(name, "dir") != 0)
+        return -916;
+#else
+    if (ret != WS_SUCCESS || WSTRCMP(name, "C:") != 0)
+        return -916;
+#endif
+
     return 0;
 }
 #endif /* WOLFSSH_TEST_INTERNAL && WOLFSSH_SCP && !WOLFSSH_SCP_USER_CALLBACKS */

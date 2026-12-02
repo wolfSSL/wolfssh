@@ -3512,8 +3512,63 @@ static void test_wolfSSH_SCP_SendRecursiveEntry(void)
     WREMOVE(NULL, filePath);
     WRMDIR(NULL, dirPath);
 }
+
+#ifndef WOLFSSH_ZEPHYR
+/* A short recursive root ending in a separator, which wolfSSH_CleanPath()
+ * leaves alone, still names its D record; a root with no name aborts. */
+static void test_wolfSSH_SCP_SendRecursiveRootSlash(void)
+{
+    WOLFSSH_CTX* ctx = NULL;
+    WOLFSSH*     ssh = NULL;
+    ScpSendCtx   sendCtx;
+    char   fileName[DEFAULT_SCP_FILE_NAME_SZ];
+    /* kept to 3 bytes with its slash: a longer path loses the slash in
+     * wolfSSH_CleanPath() and no longer tests anything */
+    char   dirName[] = "sr";
+    char   dirPath[] = "sr/";
+    char   rootPath[] = "/";
+    byte   buf[256];
+    word64 mTime = 0;
+    word64 aTime = 0;
+    word32 totalSz = 0;
+    int    fileMode = 0;
+
+    WRMDIR(NULL, dirName);
+    AssertIntEQ(WMKDIR(NULL, dirName, 0700), 0);
+
+    AssertNotNull(ctx = wolfSSH_CTX_new(WOLFSSH_ENDPOINT_SERVER, NULL));
+    AssertNotNull(ssh = wolfSSH_new(ctx));
+    WMEMSET(&sendCtx, 0, sizeof(sendCtx));
+    WMEMSET(fileName, 0, sizeof(fileName));
+
+    AssertIntEQ(wsScpSendCallback(ssh, WOLFSSH_SCP_RECURSIVE_REQUEST,
+            dirPath, fileName, (word32)sizeof(fileName), &mTime, &aTime,
+            &fileMode, 0, &totalSz, buf, (word32)sizeof(buf), &sendCtx),
+            WS_SCP_ENTER_DIR);
+    AssertStrEQ(fileName, dirName);
+    AssertIntEQ(wsScpSendCallback(ssh, WOLFSSH_SCP_RECURSIVE_REQUEST,
+            dirPath, fileName, (word32)sizeof(fileName), &mTime, &aTime,
+            &fileMode, 0, &totalSz, buf, (word32)sizeof(buf), &sendCtx),
+            WS_SCP_EXIT_DIR_FINAL);
+    AssertNull(sendCtx.currentDir);
+
+    AssertIntEQ(wsScpSendCallback(ssh, WOLFSSH_SCP_RECURSIVE_REQUEST,
+            rootPath, fileName, (word32)sizeof(fileName), &mTime, &aTime,
+            &fileMode, 0, &totalSz, buf, (word32)sizeof(buf), &sendCtx),
+            WS_SCP_ABORT);
+    AssertNull(sendCtx.currentDir);
+
+    wolfSSH_free(ssh);
+    wolfSSH_CTX_free(ctx);
+
+    WRMDIR(NULL, dirName);
+}
+#else
+static void test_wolfSSH_SCP_SendRecursiveRootSlash(void) { ; }
+#endif
 #else
 static void test_wolfSSH_SCP_SendRecursiveEntry(void) { ; }
+static void test_wolfSSH_SCP_SendRecursiveRootSlash(void) { ; }
 #endif
 
 #if defined(WOLFSSH_SCP) && !defined(WOLFSSH_SCP_USER_CALLBACKS) && \
@@ -3606,8 +3661,8 @@ static void test_wolfSSH_SCP_SendRecursiveSkipFifo(void)
 }
 
 /* A send skips a file or directory whose name holds a newline, which would
- * split its C or D record, whether it is a recursive entry or a single file.
- * A directory is not descended into, and the warning
+ * split its C or D record, whether it is a recursive entry, a single file or
+ * a recursive root. A directory is not descended into, and the warning
  * carries no newline of its own. */
 static void test_wolfSSH_SCP_SendRecursiveSkipNewline(void)
 {
@@ -3697,7 +3752,7 @@ static void test_wolfSSH_SCP_SendRecursiveSkipNewline(void)
             WS_SCP_EXIT_DIR_FINAL);
     AssertNull(sendCtx.currentDir);
 
-    /* the same name asked for as a single file */
+    /* the same names asked for as a single file or a recursive root */
     WMEMSET(&sendCtx, 0, sizeof(sendCtx));
     AssertIntEQ(wsScpSendCallback(ssh, WOLFSSH_SCP_SINGLE_FILE_REQUEST,
             badPath, fileName, (word32)sizeof(fileName), &mTime, &aTime,
@@ -3706,6 +3761,15 @@ static void test_wolfSSH_SCP_SendRecursiveSkipNewline(void)
     AssertNull(sendCtx.fp);
     AssertNotNull(ssh->scpConfirmMsg);
     AssertStrEQ(ssh->scpConfirmMsg + 1, fileWarn);
+
+    WMEMSET(&sendCtx, 0, sizeof(sendCtx));
+    AssertIntEQ(wsScpSendCallback(ssh, WOLFSSH_SCP_RECURSIVE_REQUEST,
+            badDir, fileName, (word32)sizeof(fileName), &mTime, &aTime,
+            &fileMode, 0, &totalSz, buf, (word32)sizeof(buf), &sendCtx),
+            WS_SCP_CONTINUE);
+    AssertNull(sendCtx.currentDir);
+    AssertNotNull(ssh->scpConfirmMsg);
+    AssertStrEQ(ssh->scpConfirmMsg + 1, dirWarn);
 
     wolfSSH_free(ssh);
     wolfSSH_CTX_free(ctx);
@@ -12097,6 +12161,7 @@ int wolfSSH_ApiTest(int argc, char** argv)
     test_wolfSSH_SCP_CB();
     test_wolfSSH_SCP_SendSymlinkReject();
     test_wolfSSH_SCP_SendRecursiveEntry();
+    test_wolfSSH_SCP_SendRecursiveRootSlash();
     test_wolfSSH_SCP_SendRecursiveSkipFifo();
     test_wolfSSH_SCP_SendRecursiveSkipNewline();
     test_wolfSSH_SCP_SendSingleFifo();
