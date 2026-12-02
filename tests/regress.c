@@ -10106,7 +10106,7 @@ static void TestScpRenamedRecordNameChecked(void)
     RepointHarnessInput(&harness, in, inSz);
     AssertIntEQ(ReceiveScpMessage(harness.ssh), WS_SUCCESS);
     AssertIntEQ(harness.ssh->scpMsgType, WOLFSSH_SCP_MSG_FILE);
-    AssertNull(harness.ssh->scpFileReName);
+    AssertNotNull(harness.ssh->scpFileReName);
 
     FreeChannelOpenHarness(&harness);
 
@@ -10157,6 +10157,58 @@ static void TestScpRenamedRecordNameChecked(void)
     AssertIntEQ(ReceiveScpMessage(harness.ssh), WS_SCP_BAD_MSG_E);
 
     FreeChannelOpenHarness(&harness);
+}
+
+
+/* Without -r every file record takes the local name, as OpenSSH writes
+ * each to its target, so a second one cannot create a file of its own name
+ * beside it. A recursive root's entries keep theirs. */
+static void TestScpRenameKeptWithoutRecursion(void)
+{
+    ChannelOpenHarness harness;
+    WOLFSSH_CHANNEL* channel;
+    byte in[128];
+    word32 inSz;
+    int recursive;
+
+    for (recursive = 0; recursive <= 1; recursive++) {
+        InitChannelOpenHarness(&harness, NULL, 0);
+        channel = SeedUnconfirmedChannel(&harness);
+        AssertIntEQ(ChannelUpdatePeer(channel, 5, 1024, 1024), WS_SUCCESS);
+        channel->openConfirmed = 1;
+        harness.ssh->scpIsRecursive = (byte)recursive;
+        /* as ScpCheckForRename leaves it for a local name of "dst" */
+        harness.ssh->scpFileName = (char*)WMALLOC(4, harness.ctx->heap,
+                DYNTYPE_STRING);
+        AssertNotNull(harness.ssh->scpFileName);
+        WMEMCPY(harness.ssh->scpFileName, "dst", 4);
+        harness.ssh->scpFileNameSz = 3;
+        harness.ssh->scpFileNameCap = 4;
+        harness.ssh->scpFileReName = harness.ssh->scpFileName;
+
+        inSz = BuildChannelDataPacket(channel->channel,
+                recursive ? "D0755 0 want\n" : "C0644 5 want\n",
+                in, sizeof(in));
+        inSz += BuildChannelDataPacket(channel->channel, "C0644 5 want\n",
+                in + inSz, sizeof(in) - inSz);
+        RepointHarnessInput(&harness, in, inSz);
+
+        AssertIntEQ(ReceiveScpMessage(harness.ssh), WS_SUCCESS);
+        AssertStrEQ(harness.ssh->scpFileName, "dst");
+        harness.ssh->scpMsgType = WOLFSSH_SCP_MSG_WARN; /* anything but FILE */
+        AssertIntEQ(ReceiveScpMessage(harness.ssh), WS_SUCCESS);
+        AssertIntEQ(harness.ssh->scpMsgType, WOLFSSH_SCP_MSG_FILE);
+        if (recursive) {
+            AssertNull(harness.ssh->scpFileReName);
+            AssertStrEQ(harness.ssh->scpFileName, "want");
+        }
+        else {
+            AssertNotNull(harness.ssh->scpFileReName);
+            AssertStrEQ(harness.ssh->scpFileName, "dst");
+        }
+
+        FreeChannelOpenHarness(&harness);
+    }
 }
 
 
@@ -10259,6 +10311,112 @@ static void TestScpSourceRefusesNewlineName(void)
             (const byte*)"C0644", 5));
 
     FreeChannelOpenHarness(&harness);
+}
+
+
+/* A receive callback that takes any request and writes nothing. */
+static int ScpRecvAcceptCb(WOLFSSH* ssh, int state, const char* basePath,
+        const char* fileName, int fileMode, word64 mTime, word64 aTime,
+        word32 totalFileSz, byte* buf, word32 bufSz, word32 fileOffset,
+        void* ctx)
+{
+    (void)ssh; (void)state; (void)basePath; (void)fileName; (void)fileMode;
+    (void)mTime; (void)aTime; (void)totalFileSz; (void)buf; (void)bufSz;
+    (void)fileOffset; (void)ctx;
+
+    return WS_SCP_CONTINUE;
+}
+
+/* "scp -d -t" sends several files to a directory. A target that is not one
+ * is refused before any file, as OpenSSH's sink does, rather than each file
+ * overwriting the last under the one name. Without -d it is a new name. */
+static void TestScpSinkRefusesNonDirTarget(void)
+{
+    static char reName[] = "newname";
+    const char* reason = "target is not a directory";
+    ChannelOpenHarness harness;
+    WOLFSSH_CHANNEL* channel;
+    int targetIsDir;
+    int ret;
+
+    for (targetIsDir = 0; targetIsDir <= 1; targetIsDir++) {
+        InitChannelOpenHarness(&harness, NULL, 0);
+        wolfSSH_SetScpRecv(harness.ctx, ScpRecvAcceptCb);
+        channel = SeedUnconfirmedChannel(&harness);
+        AssertIntEQ(ChannelUpdatePeer(channel, 5, 1024, 1024), WS_SUCCESS);
+        channel->openConfirmed = 1;
+        harness.ssh->scpState = SCP_SINK_BEGIN;
+        harness.ssh->scpTargetIsDir = (byte)targetIsDir;
+        harness.ssh->scpFileReName = reName;
+
+        ret = wolfSSH_TestDoScpSink(harness.ssh);
+        if (targetIsDir) {
+            AssertIntEQ(ret, WS_FATAL_ERROR);
+            AssertNotNull(MemFind(harness.io.out, harness.io.outSz,
+                    (const byte*)reason, (word32)WSTRLEN(reason)));
+        }
+        else {
+            /* the go-ahead is out, and the sink waits for a record */
+            (void)ret;
+            AssertIntEQ(harness.ssh->error, WS_WANT_READ);
+            AssertNull(MemFind(harness.io.out, harness.io.outSz,
+                    (const byte*)reason, (word32)WSTRLEN(reason)));
+        }
+
+        FreeChannelOpenHarness(&harness);
+    }
+}
+
+
+/* A recursive root that took the local name is the whole transfer, as
+ * OpenSSH's sink fails a later top-level record; one written by its own
+ * name would land beside the target. Into a directory target it is taken. */
+static void TestScpRecordAfterRenamedRootRefused(void)
+{
+    static const char* recs[] = {
+        "D0755 0 d\n", "C0644 3 in\n", "E\n", "C0644 4 .bashrc\n"
+    };
+    ChannelOpenHarness harness;
+    WOLFSSH_CHANNEL* channel;
+    byte in[256];
+    word32 inSz;
+    word32 i;
+    int renamed;
+
+    for (renamed = 0; renamed <= 1; renamed++) {
+        InitChannelOpenHarness(&harness, NULL, 0);
+        channel = SeedUnconfirmedChannel(&harness);
+        AssertIntEQ(ChannelUpdatePeer(channel, 5, 1024, 1024), WS_SUCCESS);
+        channel->openConfirmed = 1;
+        harness.ssh->scpIsRecursive = 1;
+        if (renamed) {
+            /* as ScpCheckForRename leaves it for a local name of "new" */
+            harness.ssh->scpFileName = (char*)WMALLOC(4, harness.ctx->heap,
+                    DYNTYPE_STRING);
+            AssertNotNull(harness.ssh->scpFileName);
+            WMEMCPY(harness.ssh->scpFileName, "new", 4);
+            harness.ssh->scpFileNameSz = 3;
+            harness.ssh->scpFileNameCap = 4;
+            harness.ssh->scpFileReName = harness.ssh->scpFileName;
+        }
+
+        inSz = 0;
+        for (i = 0; i < sizeof(recs) / sizeof(recs[0]); i++) {
+            inSz += BuildChannelDataPacket(channel->channel, recs[i],
+                    in + inSz, sizeof(in) - inSz);
+        }
+        RepointHarnessInput(&harness, in, inSz);
+
+        AssertIntEQ(ReceiveScpMessage(harness.ssh), WS_SUCCESS);
+        AssertIntEQ(ReceiveScpMessage(harness.ssh), WS_SUCCESS);
+        AssertStrEQ(harness.ssh->scpFileName, "in");
+        AssertIntEQ(ReceiveScpMessage(harness.ssh), WS_SUCCESS);
+        AssertIntEQ(harness.ssh->scpMsgType, WOLFSSH_SCP_MSG_END_DIR);
+        AssertIntEQ(ReceiveScpMessage(harness.ssh),
+                renamed ? WS_SCP_BAD_MSG_E : WS_SUCCESS);
+
+        FreeChannelOpenHarness(&harness);
+    }
 }
 
 #endif /* WOLFSSH_SCP */
@@ -11826,6 +11984,51 @@ static void TestScpClientRejectsDirWithoutRecursion(void)
     AssertStrEQ(harness.ssh->scpFileName, "sub");
 
     FreeChannelOpenHarness(&harness);
+}
+
+
+/* A single-file download takes only file records named as it asked,
+ * whether or not the local name replaces the record's. A recursive one
+ * takes any. */
+static void TestScpClientRejectsUnrequestedName(void)
+{
+    static char reName[] = "dst";
+    static const struct {
+        const char* rec;
+        int reName;
+        int recursive;
+        int ret;
+    } cases[] = {
+        { "C0644 5 want\n",    0, 0, WS_SUCCESS },
+        { "C0644 5 .bashrc\n", 0, 0, WS_SCP_BAD_MSG_E },
+        { "C0644 5 want\n",    1, 0, WS_SUCCESS },
+        { "C0644 5 .bashrc\n", 1, 0, WS_SCP_BAD_MSG_E },
+        { "C0644 5 .bashrc\n", 0, 1, WS_SUCCESS }
+    };
+    ChannelOpenHarness harness;
+    WOLFSSH_CHANNEL* channel;
+    byte in[128];
+    word32 inSz;
+    word32 i;
+
+    for (i = 0; i < sizeof(cases) / sizeof(cases[0]); i++) {
+        InitChannelOpenHarnessClient(&harness, NULL, 0);
+        channel = SeedUnconfirmedChannel(&harness);
+        AssertIntEQ(ChannelUpdatePeer(channel, 5, 1024, 1024), WS_SUCCESS);
+        channel->openConfirmed = 1;
+        AssertIntEQ(wolfSSH_TestScpSetRequestName(harness.ssh, "/r/want"),
+                WS_SUCCESS);
+        harness.ssh->scpIsRecursive = (byte)cases[i].recursive;
+        if (cases[i].reName)
+            harness.ssh->scpFileReName = reName;
+
+        inSz = BuildChannelDataPacket(channel->channel, cases[i].rec, in,
+                sizeof(in));
+        RepointHarnessInput(&harness, in, inSz);
+        AssertIntEQ(ReceiveScpMessage(harness.ssh), cases[i].ret);
+
+        FreeChannelOpenHarness(&harness);
+    }
 }
 #endif /* WOLFSSH_SCP && !NO_WOLFSSH_CLIENT */
 
@@ -26806,6 +27009,9 @@ int main(int argc, char** argv)
     TestScpZeroLengthDataIsNoRecord();
     TestScpStaleChannelIdIsNoError();
     TestScpRenamedRecordNameChecked();
+    TestScpRenameKeptWithoutRecursion();
+    TestScpSinkRefusesNonDirTarget();
+    TestScpRecordAfterRenamedRootRefused();
     TestScpServerRejectsDirWithoutRecursion();
     TestScpSourceRefusesNewlineName();
 #endif
@@ -26872,6 +27078,7 @@ int main(int argc, char** argv)
 #endif /* NO_WOLFSSH_SERVER */
 #if defined(WOLFSSH_SCP) && !defined(NO_WOLFSSH_CLIENT)
     TestScpClientRejectsDirWithoutRecursion();
+    TestScpClientRejectsUnrequestedName();
 #endif
 #ifndef NO_WOLFSSH_CLIENT
     TestClientRefusesForwardRequestsBeforePolicy();
