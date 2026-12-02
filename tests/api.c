@@ -9870,6 +9870,20 @@ static void test_wolfSSH_ConvertConsole_csi(void)
     AssertIntEQ(ConsoleSgr(h, def, "\x1b[31;39m"), def);
     AssertIntEQ(ConsoleSgr(h, def, "\x1b[1;31;39m"),
             def | FOREGROUND_INTENSITY);
+    /* 38 and 48 take their sub-parameters as a colour */
+    AssertIntEQ(ConsoleSgr(h, def, "\x1b[38;5;1m"), red);
+    AssertIntEQ(ConsoleSgr(h, def, "\x1b[38;5;196m"),
+            red | FOREGROUND_INTENSITY);
+    AssertIntEQ(ConsoleSgr(h, def, "\x1b[1;38;5;2m"),
+            FOREGROUND_GREEN | FOREGROUND_INTENSITY);
+    AssertIntEQ(ConsoleSgr(h, def, "\x1b[38;5;4;1m"),
+            FOREGROUND_BLUE | FOREGROUND_INTENSITY);
+    AssertIntEQ(ConsoleSgr(h, def, "\x1b[32;38;2;0;0;0m"), 0);
+    AssertIntEQ(ConsoleSgr(h, def, "\x1b[38;2;205;0;0m"), red);
+    AssertIntEQ(ConsoleSgr(h, def, "\x1b[48;5;4m"), def | BACKGROUND_BLUE);
+    AssertIntEQ(ConsoleSgr(h, def, "\x1b[48;5;244m"),
+            def | BACKGROUND_RED | BACKGROUND_GREEN | BACKGROUND_BLUE);
+    AssertIntEQ(ConsoleSgr(h, def, "\x1b[31;38;5m"), red);
 
     /* window scrolled down two rows: erase display clears the rows above
      * it too, as CSI H can move the cursor there */

@@ -132,6 +132,99 @@ static void wolfSSH_ClearScreen(WOLFSSH_HANDLE handle, word32 x1, word32 y1, wor
 }
 
 
+/* console foreground bits for xterm colour index 0-15 */
+static word32 sgrIndexColor(word32 n)
+{
+    word32 c = 0;
+
+    if (n & 1)
+        c |= FOREGROUND_RED;
+    if (n & 2)
+        c |= FOREGROUND_GREEN;
+    if (n & 4)
+        c |= FOREGROUND_BLUE;
+    if (n & 8)
+        c |= FOREGROUND_INTENSITY;
+    return c;
+}
+
+
+/* nearest console foreground bits for an RGB colour, components 0-255 */
+static word32 sgrRgbColor(word32 r, word32 g, word32 b)
+{
+    word32 m = r;
+    word32 c = 0;
+
+    if (g > m)
+        m = g;
+    if (b > m)
+        m = b;
+    if (m < 48)
+        return 0;
+    if (r * 2 > m)
+        c |= FOREGROUND_RED;
+    if (g * 2 > m)
+        c |= FOREGROUND_GREEN;
+    if (b * 2 > m)
+        c |= FOREGROUND_BLUE;
+    if (m > 230)
+        c |= FOREGROUND_INTENSITY;
+    return c;
+}
+
+
+/* Parse the 5;N or 2;R;G;B after the SGR 38 or 48 at args[*i], leaving *i
+ * on the last argument used. Returns 1 with the console foreground bits in
+ * color when the colour is complete. */
+static int sgrExtColor(const word32* args, word32 numArgs, word32* i,
+        word32* color)
+{
+    static const byte cube[6] = { 0, 95, 135, 175, 215, 255 };
+    word32 n = *i + 1;
+    word32 v;
+
+    if (n >= numArgs)
+        return 0;
+    *i = n;
+
+    if (args[n] == 5) {
+        if (n + 1 >= numArgs)
+            return 0;
+        *i = n + 1;
+        v = args[n + 1];
+        if (v < 16) {
+            *color = sgrIndexColor(v);
+        }
+        else if (v < 232) {
+            v -= 16;
+            *color = sgrRgbColor(cube[v / 36], cube[(v / 6) % 6],
+                    cube[v % 6]);
+        }
+        else if (v < 256) {
+            v = 8 + 10 * (v - 232);
+            *color = sgrRgbColor(v, v, v);
+        }
+        else {
+            return 0;
+        }
+        return 1;
+    }
+
+    if (args[n] == 2) {
+        if (n + 3 >= numArgs) {
+            *i = numArgs - 1;
+            return 0;
+        }
+        *i = n + 3;
+        *color = sgrRgbColor(min(args[n + 1], 255), min(args[n + 2], 255),
+                min(args[n + 3], 255));
+        return 1;
+    }
+
+    return 0;
+}
+
+
 static void doDisplayAttributes(WOLFSSH* ssh, WOLFSSH_HANDLE handle, word32* args, word32 numArgs)
 {
     word32 i = 0;
@@ -219,6 +312,17 @@ static void doDisplayAttributes(WOLFSSH* ssh, WOLFSSH_HANDLE handle, word32* arg
                 atr |= WS_MASK_RBGFG;
                 break;
 
+            case 38: /* extended foreground, 5;N or 2;R;G;B */
+            {
+                word32 color = 0;
+
+                if (sgrExtColor(args, numArgs, &i, &color)) {
+                    atr &= ~WS_MASK_RBGFG;
+                    atr |= color;
+                }
+                break;
+            }
+
             case 39: /* default foreground, bold kept */
                 atr &= ~WS_MASK_RBGFG;
                 atr |= (ssh->defaultAttr & WS_MASK_RBGFG);
@@ -261,6 +365,17 @@ static void doDisplayAttributes(WOLFSSH* ssh, WOLFSSH_HANDLE handle, word32* arg
             case 47: /* white background */
                 atr |= WS_MASK_RBGBG;
                 break;
+
+            case 48: /* extended background, 5;N or 2;R;G;B */
+            {
+                word32 color = 0;
+
+                if (sgrExtColor(args, numArgs, &i, &color)) {
+                    atr &= ~WS_MASK_RBGBG;
+                    atr |= color << 4;
+                }
+                break;
+            }
 
             case 49: /* default background */
                 atr &= ~WS_MASK_BG;
