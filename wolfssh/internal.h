@@ -2290,6 +2290,7 @@ enum WS_MessageIdLimits {
 #ifndef NO_WOLFSSH_CLIENT
     WOLFSSH_API int wolfSSH_TestScpMakeCmd(const char* name, char dir,
             char** cmd, void* heap);
+    WOLFSSH_API int wolfSSH_TestScpCmdIsRecursive(const char* cmd);
 #endif
 #endif /* WOLFSSH_SCP */
 #ifndef WOLFSSH_NO_DH

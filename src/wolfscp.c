@@ -1415,6 +1415,40 @@ static int GetScpFileSize(WOLFSSH* ssh, byte* buf, word32 bufSz,
     return ret;
 }
 
+/* A record name is one path component: not empty, ".", "..", nor holding
+ * a '/'. Where it names the local file (local set), it also holds no
+ * separator of the local filesystem. */
+static int ScpCheckFileName(WOLFSSH* ssh, const char* fileName, word32 len,
+        byte local)
+{
+    word32 i;
+
+    if (len == 0 ||
+            (len == 1 && fileName[0] == '.') ||
+            (len == 2 && fileName[0] == '.' && fileName[1] == '.')) {
+        WLOG(WS_LOG_ERROR, "scp: invalid file name component received");
+        wolfSSH_SetScpErrorMsg(ssh, "invalid file name");
+        return WS_SCP_BAD_MSG_E;
+    }
+
+    for (i = 0; i < len; i++) {
+        char c = fileName[i];
+
+        if (c == '/' || (local && (c == '\\'
+#if defined(USE_WINDOWS_API) || defined(WOLFSSL_NUCLEUS)
+            || c == ':'
+#endif
+        ))) {
+            WLOG(WS_LOG_ERROR, "scp: invalid file name component received");
+            wolfSSH_SetScpErrorMsg(ssh, "invalid file name");
+            return WS_SCP_BAD_MSG_E;
+        }
+    }
+
+    return WS_SUCCESS;
+}
+
+
 /* Reads file name from beginning of string, expects string to be
  * null terminated.
  *
@@ -1444,31 +1478,11 @@ static int GetScpFileName(WOLFSSH* ssh, byte* buf, word32 bufSz,
         ret = WS_SCP_CMD_E;
 
     if (ret == WS_SUCCESS) {
-        word32 i;
-
         fileName = (const char*)(buf + idx);
 
-        if (len == 0 ||
-                (len == 1 && fileName[0] == '.') ||
-                (len == 2 && fileName[0] == '.' && fileName[1] == '.')) {
-            WLOG(WS_LOG_ERROR, "scp: invalid file name component received");
-            wolfSSH_SetScpErrorMsg(ssh, "invalid file name");
-            return WS_SCP_BAD_MSG_E;
-        }
-
-        for (i = 0; i < len; i++) {
-            char c = fileName[i];
-
-            if (c == '/' || c == '\\'
-#if defined(USE_WINDOWS_API) || defined(WOLFSSL_NUCLEUS)
-                || c == ':'
-#endif
-            ) {
-                WLOG(WS_LOG_ERROR, "scp: invalid file name component received");
-                wolfSSH_SetScpErrorMsg(ssh, "invalid file name");
-                return WS_SCP_BAD_MSG_E;
-            }
-        }
+        ret = ScpCheckFileName(ssh, fileName, len, 1);
+        if (ret != WS_SUCCESS)
+            return ret;
 
         /* reuse the existing allocation when the name plus its terminator
          * fits; scpFileNameCap is the allocation size, so this is correct no
@@ -1878,33 +1892,40 @@ int ParseScpCommand(WOLFSSH* ssh)
         while ((idx + 1 < cmdSz) && (ret == WS_SUCCESS) && !pathDone) {
 
             if (cmd[idx] == ' ' && cmd[idx + 1] == '-' && (idx + 2 < cmdSz)) {
-                idx = idx + 2;
+                /* every letter of a group such as "-pr" counts */
+                for (idx = idx + 2; idx < cmdSz && cmd[idx] != ' '; idx++) {
+                    switch (cmd[idx]) {
+                        case 'r':
+                            ssh->scpIsRecursive = 1;
+                            ssh->scpRequestType =
+                                    WOLFSSH_SCP_RECURSIVE_REQUEST;
+                            break;
 
-                switch (cmd[idx]) {
-                    case 'r':
-                        ssh->scpIsRecursive = 1;
-                        ssh->scpRequestType = WOLFSSH_SCP_RECURSIVE_REQUEST;
-                        break;
+                        case 'p':
+                            ssh->scpTimestamp = 1;
+                            break;
 
-                    case 'p':
-                        ssh->scpTimestamp = 1;
-                        break;
-
-                    case 't':
-                    case 'f':
-                        ssh->scpDirection = (cmd[idx] == 't') ?
-                                WOLFSSH_SCP_TO : WOLFSSH_SCP_FROM;
-                        /* the rest of the command is the path, so stop
-                         * scanning for options */
-                        pathDone = 1;
-                        /* skip the option letter and the space */
-                        ret = ScpSetCommandPath(ssh, cmd, cmdSz, idx + 2);
-                        if (ret == WS_SUCCESS && ssh->scpBasePath != NULL &&
-                                ssh->scpDirection == WOLFSSH_SCP_TO) {
-                            ret = ParseBasePathHelper(ssh);
-                        }
-                        break;
-                } /* end switch */
+                        case 't':
+                        case 'f':
+                            ssh->scpDirection = (cmd[idx] == 't') ?
+                                    WOLFSSH_SCP_TO : WOLFSSH_SCP_FROM;
+                            /* the rest of the command is the path, so
+                             * stop scanning for options */
+                            pathDone = 1;
+                            break;
+                    } /* end switch */
+                }
+                if (pathDone) {
+                    /* skip the space after the option group */
+                    ret = ScpSetCommandPath(ssh, cmd, cmdSz, idx + 1);
+                    if (ret == WS_SUCCESS && ssh->scpBasePath != NULL &&
+                            ssh->scpDirection == WOLFSSH_SCP_TO) {
+                        ret = ParseBasePathHelper(ssh);
+                    }
+                }
+                /* idx is on the space ending the group, which may start
+                 * the next one */
+                continue;
             }
             idx++;
         } /* end while */
@@ -2070,11 +2091,27 @@ int ReceiveScpMessage(WOLFSSH* ssh)
             if ((ret = GetScpFileSize(ssh, buf, sz, &idx)) != WS_SUCCESS)
                 break;
 
+            /* a transfer not asked to recurse takes no directory */
+            if (buf[0] == 'D' && !ssh->scpIsRecursive) {
+                WLOG(WS_LOG_ERROR, "scp: received directory without -r");
+                wolfSSH_SetScpErrorMsg(ssh, "received directory without -r");
+                ret = WS_SCP_BAD_MSG_E;
+                break;
+            }
+
             if (ssh->scpFileReName == NULL) {
                 ret = GetScpFileName(ssh, buf, sz, &idx);
             }
             else {
-                ssh->scpFileReName = NULL;
+                /* the local name replaces it, but it must still be one;
+                 * "scp -r . host:new" names the directory "." */
+                if (buf[0] == 'D' && WSTRCMP((char*)(buf + idx), ".") == 0)
+                    ret = WS_SUCCESS;
+                else
+                    ret = ScpCheckFileName(ssh, (const char*)(buf + idx),
+                            (word32)WSTRLEN((char*)(buf + idx)), 0);
+                if (ret == WS_SUCCESS)
+                    ssh->scpFileReName = NULL;
             }
             break;
 
@@ -2424,6 +2461,62 @@ int wolfSSH_SCP_to(WOLFSSH* ssh, const char* src, const char* dst)
 }
 
 
+/* Whether the exec command this client sent asks for recursion: an "r" in
+ * any word starting with "-" after the scp word (scp or .../scp) and ahead
+ * of a "--". A getopt server takes options after -f too, so a word is not
+ * known to be the path. Words before the scp word belong to a wrapper such as
+ * sudo. With no scp word the command is not understood, and it counts as
+ * recursive: a mistake that way only skips the checks, the other way it
+ * fails a transfer that was asked for. */
+static byte ScpCmdIsRecursive(const byte* cmd, word32 sz)
+{
+    word32 i = 0;
+    word32 end;
+    word32 base;
+    byte seenScp = 0;
+
+    if (cmd == NULL)
+        return 1;
+
+    while (i < sz) {
+        while (i < sz && (cmd[i] == ' ' || cmd[i] == '\t'))
+            i++;
+        if (i == sz)
+            break;
+        base = i;
+        for (end = i; end < sz && cmd[end] != ' ' && cmd[end] != '\t';
+                end++) {
+            if (cmd[end] == '/')
+                base = end + 1;
+        }
+
+        if (!seenScp) {
+            if (end - base == 3 && WMEMCMP(cmd + base, "scp", 3) == 0)
+                seenScp = 1;
+        }
+        else if (cmd[i] == '-') {
+            if (end - i == 2 && cmd[i + 1] == '-')
+                break;
+            for (; i < end; i++) {
+                if (cmd[i] == 'r')
+                    return 1;
+            }
+        }
+        i = end;
+    }
+
+    return seenScp ? 0 : 1;
+}
+
+
+#ifdef WOLFSSH_TEST_INTERNAL
+int wolfSSH_TestScpCmdIsRecursive(const char* cmd)
+{
+    return ScpCmdIsRecursive((const byte*)cmd, (word32)WSTRLEN(cmd));
+}
+#endif /* WOLFSSH_TEST_INTERNAL */
+
+
 int wolfSSH_SCP_from(WOLFSSH* ssh, const char* src, const char* dst)
 {
     int ret = WS_SUCCESS;
@@ -2471,6 +2564,8 @@ int wolfSSH_SCP_from(WOLFSSH* ssh, const char* src, const char* dst)
         if (ret == WS_SUCCESS) {
             ssh->scpState = SCP_SINK_BEGIN;
             ssh->scpRequestState = SCP_SINK;
+            ssh->scpIsRecursive = ScpCmdIsRecursive(ssh->channelName,
+                    ssh->channelNameSz);
         }
         if (cmd) {
             WFREE(cmd, ssh->ctx->heap, DYNTYPE_STRING);

@@ -5284,6 +5284,16 @@ static int test_ScpParseCommand(void)
     if (result == 0)
         result = ScpParseCommandCase("scp -f ./x -r", WS_SUCCESS,
                 WOLFSSH_SCP_FROM, "./x -r", NULL, 0);
+    /* every letter of an option group counts */
+    if (result == 0)
+        result = ScpParseCommandCase("scp -pr -f /tmp/a", WS_SUCCESS,
+                WOLFSSH_SCP_FROM, "/tmp/a", NULL, 1);
+    if (result == 0)
+        result = ScpParseCommandCase("scp -rf /tmp/a", WS_SUCCESS,
+                WOLFSSH_SCP_FROM, "/tmp/a", NULL, 1);
+    if (result == 0)
+        result = ScpParseCommandCase("scp -pt -- -file", WS_SUCCESS,
+                WOLFSSH_SCP_TO, ".", "-file", 0);
     /* "--" before a path starting with "-", as OpenSSH sends it */
     if (result == 0)
         result = ScpParseCommandCase("scp -r -f -- -x", WS_SUCCESS,
@@ -5532,6 +5542,48 @@ static int test_ScpMakeCmd(void)
     }
 
     return result;
+}
+
+
+/* The client sink takes D records only when its own exec command asked for
+ * recursion, so the scan has to find "r" among scp's options, never in the
+ * path or a wrapper's options. A command it cannot read counts as recursive,
+ * which only skips the checks. */
+static int test_ScpCmdIsRecursive(void)
+{
+    static const struct {
+        const char* cmd;
+        int recursive;
+    } cases[] = {
+        { "scp -f /tmp/a",       0 },
+        { "scp -r -f /tmp/a",    1 },
+        { "scp -p -r -f dir",    1 },
+        { "scp -rf dir",         1 },
+        { "scp -f -r dir",       1 },  /* getopt reads past -f */
+        { "sudo scp -r -f dir",  1 },
+        { "scp\t-r\t-f dir",     1 },
+        { "scp -f -- -r",        0 },
+        { "scp -- -r",           0 },
+        { "scp -t /tmp/r",       0 },
+        { "scp /tmp/-r",         0 },
+        { "scp",                 0 },
+        { "/usr/bin/scp -r -f d", 1 },
+        { "sudo --preserve-env scp -f /tmp/a", 0 },
+        { "sudo -- scp -r -f dir", 1 },
+        { "sudo -u root scp -f /tmp/a", 0 },
+        { "sudo -r scp -f /tmp/a", 0 },
+        { "scp -f /tmp/scp",     0 },
+        { "nice -n 5 sh -c \"scp -f a\"", 1 },  /* not understood */
+        { "",                    1 }
+    };
+    word32 i;
+
+    for (i = 0; i < sizeof(cases) / sizeof(cases[0]); i++) {
+        if (wolfSSH_TestScpCmdIsRecursive(cases[i].cmd) != cases[i].recursive)
+            return -4883;
+    }
+
+    return 0;
 }
 #endif /* !NO_WOLFSSH_CLIENT */
 #endif /* WOLFSSH_TEST_INTERNAL && WOLFSSH_SCP */
@@ -31155,6 +31207,10 @@ int wolfSSH_UnitTest(int argc, char** argv)
 #ifndef NO_WOLFSSH_CLIENT
     unitResult = test_ScpMakeCmd();
     printf("ScpMakeCmd: %s (result=%d)\n",
+            (unitResult == 0 ? "SUCCESS" : "FAILED"), unitResult);
+    testResult = testResult || (unitResult != 0);
+    unitResult = test_ScpCmdIsRecursive();
+    printf("ScpCmdIsRecursive: %s (result=%d)\n",
             (unitResult == 0 ? "SUCCESS" : "FAILED"), unitResult);
     testResult = testResult || (unitResult != 0);
 #endif
