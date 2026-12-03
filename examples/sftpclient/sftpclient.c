@@ -710,12 +710,14 @@ static int doCmds(func_args* args)
                     if (ret == WS_PERMISSIONS) {
                         if (SFTP_FPUTS(args, "Insufficient permissions\n") < 0) {
                             err_msg("fputs error");
+                            WFREE(f, NULL, DYNAMIC_TYPE_TMP_BUFFER);
                             return -1;
                         }
                     }
                     else if (err != WS_WANT_READ && err != WS_WANT_WRITE) {
                         if (SFTP_FPUTS(args, "Error writing directory\n") < 0) {
                             err_msg("fputs error");
+                            WFREE(f, NULL, DYNAMIC_TYPE_TMP_BUFFER);
                             return -1;
                         }
                     }
@@ -791,6 +793,7 @@ static int doCmds(func_args* args)
                 }
                 if (SFTP_FPUTS(args, buf) < 0) {
                     err_msg("fputs error");
+                    WFREE(f, NULL, DYNAMIC_TYPE_TMP_BUFFER);
                     return -1;
                 }
             }
@@ -818,17 +821,20 @@ static int doCmds(func_args* args)
                 if (wolfSSH_get_error(ssh) == WS_SFTP_NOT_FILE_E) {
                     if (SFTP_FPUTS(args, "Not a regular file\n")  < 0) {
                          err_msg("fputs error");
+                         WFREE(f, NULL, DYNAMIC_TYPE_TMP_BUFFER);
                          return -1;
                     }
                 }
                 if (SFTP_FPUTS(args, "Error getting file\n")  < 0) {
                      err_msg("fputs error");
+                     WFREE(f, NULL, DYNAMIC_TYPE_TMP_BUFFER);
                      return -1;
                 }
             }
             else {
                 if (SFTP_FPUTS(args, "\n") < 0) { /* new line after status output */
                      err_msg("fputs error");
+                     WFREE(f, NULL, DYNAMIC_TYPE_TMP_BUFFER);
                      return -1;
                 }
             }
@@ -903,6 +909,7 @@ static int doCmds(func_args* args)
                 }
                 if (SFTP_FPUTS(args, buf) < 0) {
                      err_msg("fputs error");
+                     WFREE(f, NULL, DYNAMIC_TYPE_TMP_BUFFER);
                      return -1;
                 }
 
@@ -931,17 +938,20 @@ static int doCmds(func_args* args)
                 if (wolfSSH_get_error(ssh) == WS_SFTP_NOT_FILE_E) {
                     if (SFTP_FPUTS(args, "Not a regular file\n")  < 0) {
                          err_msg("fputs error");
+                         WFREE(f, NULL, DYNAMIC_TYPE_TMP_BUFFER);
                          return -1;
                     }
                 }
                 if (SFTP_FPUTS(args, "Error pushing file\n") < 0) {
                     err_msg("fputs error");
+                    WFREE(f, NULL, DYNAMIC_TYPE_TMP_BUFFER);
                     return -1;
                 }
             }
             else {
                 if (SFTP_FPUTS(args, "\n") < 0) { /* new line after status output */
                     err_msg("fputs error");
+                    WFREE(f, NULL, DYNAMIC_TYPE_TMP_BUFFER);
                     return -1;
                 }
             }
@@ -1018,6 +1028,7 @@ static int doCmds(func_args* args)
             if (ret != WS_SUCCESS) {
                 if (SFTP_FPUTS(args, "Error changing directory\n") < 0) {
                     err_msg("fputs error");
+                    WFREE(f, NULL, DYNAMIC_TYPE_TMP_BUFFER);
                     return -1;
                 }
             }
@@ -1028,6 +1039,7 @@ static int doCmds(func_args* args)
                 workingDir = (char*)WMALLOC(sz + 1, NULL, DYNAMIC_TYPE_TMP_BUFFER);
                 if (workingDir == NULL) {
                     err_msg("Error malloc'ing");
+                    WFREE(f, NULL, DYNAMIC_TYPE_TMP_BUFFER);
                     return -1;
                 }
                 WMEMCPY(workingDir, pt, sz);
@@ -1131,12 +1143,14 @@ static int doCmds(func_args* args)
                 if (ret == WS_PERMISSIONS) {
                     if (SFTP_FPUTS(args, "Insufficient permissions\n") < 0) {
                         err_msg("fputs error");
+                        WFREE(f, NULL, DYNAMIC_TYPE_TMP_BUFFER);
                         return -1;
                     }
                 }
                 else {
                     if (SFTP_FPUTS(args, "Error writing directory\n") < 0) {
                         err_msg("fputs error");
+                        WFREE(f, NULL, DYNAMIC_TYPE_TMP_BUFFER);
                         return -1;
                     }
                 }
@@ -1187,12 +1201,14 @@ static int doCmds(func_args* args)
                 if (ret == WS_PERMISSIONS) {
                     if (SFTP_FPUTS(args, "Insufficient permissions\n") < 0) {
                         err_msg("fputs error");
+                        WFREE(f, NULL, DYNAMIC_TYPE_TMP_BUFFER);
                         return -1;
                     }
                 }
                 else {
                     if (SFTP_FPUTS(args, "Error writing directory\n") < 0) {
                         err_msg("fputs error");
+                        WFREE(f, NULL, DYNAMIC_TYPE_TMP_BUFFER);
                         return -1;
                     }
                 }
@@ -1280,6 +1296,8 @@ static int doCmds(func_args* args)
             if (ret != WS_SUCCESS) {
                 if (SFTP_FPUTS(args, "Error with rename\n") < 0) {
                     err_msg("fputs error");
+                    WFREE(f, NULL, DYNAMIC_TYPE_TMP_BUFFER);
+                    WFREE(fTo, NULL, DYNAMIC_TYPE_TMP_BUFFER);
                     return -1;
                 }
             }
