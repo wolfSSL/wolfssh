@@ -247,6 +247,7 @@ typedef struct WS_SFTP_LS_STATE {
     enum WS_SFTP_LS_STATE_ID state;
     byte handle[WOLFSSH_MAX_HANDLE];
     int sz;
+    int readErr; /* READDIR failure, reported once the handle is closed */
     WS_SFTPNAME* name;
 } WS_SFTP_LS_STATE;
 
@@ -7375,6 +7376,7 @@ int SendPacketType(WOLFSSH* ssh, byte type, byte* buf, word32 bufSz)
                 if (wolfSSH_SFTP_buffer_create(ssh, &state->buffer,
                         bufSz + WOLFSSH_SFTP_HEADER + UINT32_SZ) !=
                         WS_SUCCESS) {
+                    ssh->error = WS_MEMORY_E;
                     wolfSSH_SFTP_ClearState(ssh, STATE_ID_SEND);
                     return WS_MEMORY_E;
                 }
@@ -7852,6 +7854,7 @@ static WS_SFTPNAME* wolfSSH_SFTP_DoName(WOLFSSH* ssh)
             if (wolfSSH_SFTP_buffer_create(ssh, &state->buffer, maxSz) !=
                     WS_SUCCESS) {
                 WLOG(WS_LOG_SFTP, "Could not malloc memory");
+                ssh->error = WS_MEMORY_E;
                 wolfSSH_SFTP_ClearState(ssh, STATE_ID_NAME);
                 return NULL;
             }
@@ -7863,6 +7866,9 @@ static WS_SFTPNAME* wolfSSH_SFTP_DoName(WOLFSSH* ssh)
                         wolfSSH_SFTP_buffer_size(&state->buffer));
                 if (ret < 0) {
                     if (!NoticeError(ssh)) {
+                        if (ssh->error == WS_SUCCESS) {
+                            ssh->error = ret;
+                        }
                         wolfSSH_SFTP_ClearState(ssh, STATE_ID_NAME);
                     }
                     return NULL;
@@ -7874,7 +7880,9 @@ static WS_SFTPNAME* wolfSSH_SFTP_DoName(WOLFSSH* ssh)
                 if (ret < 0) {
                     ssh->error = ret;
                 }
-                else if (ret != WOLFSSH_FTP_OK) {
+                else {
+                    /* even STATUS(OK) carries no names, so it fails */
+                    ssh->sftpNameStatus = ret;
                     WLOG(WS_LOG_SFTP, "SFTP server returned status %d", ret);
                     ssh->error = WS_SFTP_STATUS_NOT_OK;
                 }
@@ -7897,6 +7905,9 @@ static WS_SFTPNAME* wolfSSH_SFTP_DoName(WOLFSSH* ssh)
                     wolfSSH_SFTP_buffer_idx(&state->buffer));
             if (ret <= 0) {
                 if (!NoticeError(ssh)) {
+                    if (ssh->error == WS_SUCCESS) {
+                        ssh->error = ret < 0 ? ret : WS_BUFFER_E;
+                    }
                     wolfSSH_SFTP_ClearState(ssh, STATE_ID_NAME);
                 }
                 return NULL;
@@ -7986,8 +7997,13 @@ static WS_SFTPNAME* wolfSSH_SFTP_DoName(WOLFSSH* ssh)
             wolfSSH_SFTP_ClearState(ssh, STATE_ID_NAME);
             if (ret != WS_SUCCESS) {
                 WLOG(WS_LOG_SFTP, "Error with reading file names");
+                ssh->error = ret;
                 wolfSSH_SFTPNAME_list_free(n);
                 return NULL;
+            }
+            if (n == NULL) {
+                /* an empty NAME ends a listing as EOF does */
+                ssh->sftpNameStatus = WOLFSSH_FTP_EOF;
             }
             break;
     }
@@ -8183,20 +8199,32 @@ int wolfSSH_TestSftpGetHandle(WOLFSSH* ssh, byte* handle, word32* handleSz)
 #endif
 
 
+/* A failed LS step keeps the error it set, or records err, so the NULL
+ * return never reads as an empty directory. */
+static void SFTP_LsSetError(WOLFSSH* ssh, int err)
+{
+    if (ssh->error == WS_SUCCESS) {
+        ssh->error = err;
+    }
+}
+
+
 /* Used to get a list of all files and their attributes from a directory.
  *
  * dir  NULL terminated string of the directory to list
- *
- * returns a linked list of files in the directory on success, NULL on failure
  */
 WS_SFTPNAME* wolfSSH_SFTP_LS(WOLFSSH* ssh, char* dir)
 {
     struct WS_SFTP_LS_STATE* state = NULL;
     WS_SFTPNAME* name = NULL;
     WS_SFTPNAME* names = NULL;
+    int ret;
 
     if (ssh == NULL || dir == NULL) {
         WLOG(WS_LOG_SFTP, "Bad argument passed in");
+        if (ssh != NULL) {
+            ssh->error = WS_BAD_ARGUMENT;
+        }
         return NULL;
     }
 
@@ -8220,6 +8248,7 @@ WS_SFTPNAME* wolfSSH_SFTP_LS(WOLFSSH* ssh, char* dir)
                 if (ssh->error != WS_WANT_READ
                         && ssh->error != WS_WANT_WRITE
                         && ssh->error != WS_REKEYING) {
+                    SFTP_LsSetError(ssh, WS_FATAL_ERROR);
                     wolfSSH_SFTP_ClearState(ssh, STATE_ID_LS);
                 }
                 return NULL;
@@ -8228,12 +8257,14 @@ WS_SFTPNAME* wolfSSH_SFTP_LS(WOLFSSH* ssh, char* dir)
             FALL_THROUGH;
 
         case STATE_LS_OPENDIR:
-            if (wolfSSH_SFTP_OpenDir(ssh, (byte*)state->name->fName,
-                        state->name->fSz) != WS_SUCCESS) {
+            ret = wolfSSH_SFTP_OpenDir(ssh, (byte*)state->name->fName,
+                    state->name->fSz);
+            if (ret != WS_SUCCESS) {
                 WLOG(WS_LOG_SFTP, "Unable to open directory");
                 if (ssh->error != WS_WANT_READ
                         && ssh->error != WS_WANT_WRITE
                         && ssh->error != WS_REKEYING) {
+                    SFTP_LsSetError(ssh, ret);
                     wolfSSH_SFTPNAME_list_free(state->name); state->name = NULL;
                     wolfSSH_SFTP_ClearState(ssh, STATE_ID_LS);
                 }
@@ -8246,12 +8277,14 @@ WS_SFTPNAME* wolfSSH_SFTP_LS(WOLFSSH* ssh, char* dir)
 
         case STATE_LS_GETHANDLE:
             /* get the handle from opening the directory and read with it */
-            if (wolfSSH_SFTP_GetHandle(ssh, state->handle, (word32*)&state->sz)
-                    != WS_SUCCESS) {
+            ret = wolfSSH_SFTP_GetHandle(ssh, state->handle,
+                    (word32*)&state->sz);
+            if (ret != WS_SUCCESS) {
                 WLOG(WS_LOG_SFTP, "Unable to get handle");
                 if (ssh->error != WS_WANT_READ
                         && ssh->error != WS_WANT_WRITE
                         && ssh->error != WS_REKEYING) {
+                    SFTP_LsSetError(ssh, ret);
                     wolfSSH_SFTP_ClearState(ssh, STATE_ID_LS);
                 }
                 return NULL;
@@ -8260,20 +8293,14 @@ WS_SFTPNAME* wolfSSH_SFTP_LS(WOLFSSH* ssh, char* dir)
             FALL_THROUGH;
 
         case STATE_LS_READDIR:
-            /* Now read the dir. Note in non-blocking we might get here multiple
-             * times so we have to assign to state->name later. */
-            names = wolfSSH_SFTP_ReadDir(ssh, state->handle, state->sz);
-            if (names == NULL) {
-                if (ssh->error == WS_WANT_READ
-                        || ssh->error == WS_WANT_WRITE
-                        || ssh->error == WS_REKEYING) {
-                    return NULL;
+            /* Read until the server reports EOF. In non-blocking mode this
+             * case is entered again, so entries collect in state->name. */
+            for (;;) {
+                ssh->sftpNameStatus = WOLFSSH_FTP_OK;
+                names = wolfSSH_SFTP_ReadDir(ssh, state->handle, state->sz);
+                if (names == NULL) {
+                    break;
                 }
-                WLOG(WS_LOG_SFTP, "Error reading directory");
-                /* fall through because the handle should always be closed */
-            }
-
-            while (names != NULL) {
                 if (state->name == NULL) {
                     state->name = names;
                 }
@@ -8285,35 +8312,48 @@ WS_SFTPNAME* wolfSSH_SFTP_LS(WOLFSSH* ssh, char* dir)
                          runner = runner->next);
                     runner->next = names;
                 }
-                names = wolfSSH_SFTP_ReadDir(ssh, state->handle, state->sz);
-                if (names == NULL) {
-                    if (ssh->error == WS_WANT_READ
-                        || ssh->error == WS_WANT_WRITE
-                        || ssh->error == WS_REKEYING) {
-                        /* State does not change so we will get back to this
-                         * case clause in non-blocking mode. */
-                        return NULL;
-                    }
-                    WLOG(WS_LOG_SFTP, "Error reading directory");
-                    /* fall through, the handle should always be closed */
-                }
             }
-
+            if (ssh->error == WS_WANT_READ
+                    || ssh->error == WS_WANT_WRITE
+                    || ssh->error == WS_REKEYING) {
+                return NULL;
+            }
+            /* only EOF, or a NAME with no entries, ends the listing */
+            if (ssh->sftpNameStatus == WOLFSSH_FTP_EOF) {
+                ssh->error = WS_SUCCESS;
+            }
+            else {
+                WLOG(WS_LOG_SFTP, "Error reading directory");
+                SFTP_LsSetError(ssh, WS_FATAL_ERROR);
+                state->readErr = ssh->error;
+            }
+            /* the handle is closed either way */
             state->state = STATE_LS_CLOSE;
             FALL_THROUGH;
 
         case STATE_LS_CLOSE:
             /* close dir when finished */
-            if (wolfSSH_SFTP_Close(ssh, state->handle, state->sz)
-                    != WS_SUCCESS) {
+            ret = wolfSSH_SFTP_Close(ssh, state->handle, state->sz);
+            if (ret != WS_SUCCESS) {
                 WLOG(WS_LOG_SFTP, "Error closing handle");
                 if (ssh->error != WS_WANT_READ
                         && ssh->error != WS_WANT_WRITE
                         && ssh->error != WS_REKEYING) {
+                    if (state->readErr != WS_SUCCESS) {
+                        ssh->error = state->readErr;
+                    }
+                    else {
+                        SFTP_LsSetError(ssh, ret);
+                    }
                     wolfSSH_SFTPNAME_list_free(state->name);
                     state->name = NULL;
                     wolfSSH_SFTP_ClearState(ssh, STATE_ID_LS);
                 }
+                return NULL;
+            }
+            if (state->readErr != WS_SUCCESS) {
+                ssh->error = state->readErr;
+                wolfSSH_SFTP_ClearState(ssh, STATE_ID_LS);
                 return NULL;
             }
             break;
