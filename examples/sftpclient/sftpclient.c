@@ -66,7 +66,6 @@ static WOLFSSH* ssh = NULL;
 static char* workingDir;
 #define fin stdin
 #define fout stdout
-#define MAX_CMD_SZ 7
 
 
 #define AUTOPILOT_OFF 0
@@ -472,9 +471,30 @@ static INLINE char* SFTP_FGETS(func_args* args, char* msg, int msgSz)
 }
 
 
+/* Returns the argument text when kw is the first word of line, else NULL.
+ * Blanks before the keyword and between it and its arguments are skipped,
+ * so a keyword inside a file name or another command never matches. */
+static char* sftpCmdArgs(char* line, const char* kw)
+{
+    size_t kwSz = WSTRLEN(kw);
+
+    while (*line == ' ' || *line == '\t')
+        line++;
+    if (WSTRNCMP(line, kw, kwSz) != 0)
+        return NULL;
+    line += kwSz;
+    if (*line != '\0' && *line != ' ' && *line != '\t' && *line != '\r' &&
+            *line != '\n')
+        return NULL;
+    while (*line == ' ' || *line == '\t')
+        line++;
+    return line;
+}
+
+
 /*
  * Parse "<mode> <path>" from a SFTP command argument string.
- * pt:         points past the command keyword (caller advanced by sizeof).
+ * pt:         points at the argument text after the command keyword.
  * modeBuf:    caller buffer of WOLFSSH_MAX_OCTET_LEN bytes; receives the
  *             null-terminated octal mode token on success.
  * pathOut:    receives a pointer to the resolved remote path on success.
@@ -553,6 +573,7 @@ static int doCmds(func_args* args)
     do {
         char msg[WOLFSSH_MAX_FILENAME * 2];
         char* pt;
+        size_t msgSz;
 
         if (wolfSSH_get_error(ssh) == WS_SOCKET_ERROR_E) {
             if (SFTP_FPUTS(args, "peer disconnected\n") < 0) {
@@ -575,19 +596,14 @@ static int doCmds(func_args* args)
         }
         msg[WOLFSSH_MAX_FILENAME * 2 - 1] = '\0';
 
-        /* Anchored to the start of the line so a file name containing
-         * "creat" in another command does not match, and dispatched ahead
-         * of the unanchored substring matchers below so none of them can
-         * steal a creat line whose mode or path contains "get", "cd", etc.
-         * The keyword may be followed by a space, tab, or end of line; the
-         * bare-keyword form still reaches sftpParseModeAndPath so its
-         * empty-argument handling stays covered. */
-        pt = msg;
-        while (*pt == ' ' || *pt == '\t')
-            pt++;
-        if (WSTRNCMP(pt, "creat", 5) == 0 &&
-                (pt[5] == '\0' || pt[5] == ' ' || pt[5] == '\t' ||
-                 pt[5] == '\n')) {
+        /* drop the line ending, LF or CRLF, so no argument keeps a CR */
+        msgSz = WSTRLEN(msg);
+        while (msgSz > 0 &&
+                (msg[msgSz - 1] == '\n' || msg[msgSz - 1] == '\r')) {
+            msg[--msgSz] = '\0';
+        }
+
+        if ((pt = sftpCmdArgs(msg, "creat")) != NULL) {
             char*            f = NULL;
             char*            path;
             char             mode[WOLFSSH_MAX_OCTET_LEN];
@@ -599,9 +615,6 @@ static int doCmds(func_args* args)
             unsigned long    perVal;
             char*            modeEnd;
 
-            pt += 5;
-            while (*pt == ' ' || *pt == '\t')
-                pt++;
             parseRet = sftpParseModeAndPath(pt, mode, &path, &f, workingDir);
             if (parseRet == 1) {
                 printf("error with getting mode\r\n");
@@ -669,11 +682,10 @@ static int doCmds(func_args* args)
             continue;
         }
 
-        if ((pt = WSTRNSTR(msg, "mkdir", sizeof(msg))) != NULL) {
+        if ((pt = sftpCmdArgs(msg, "mkdir")) != NULL) {
             int sz;
             char* f = NULL;
 
-            pt += sizeof("mkdir");
             sz = (int)WSTRLEN(pt);
 
             if (sz > 0 && pt[sz - 1] == '\n') pt[sz - 1] = '\0';
@@ -714,16 +726,17 @@ static int doCmds(func_args* args)
             continue;
         }
 
-        if (WSTRNSTR(msg, "reget", MAX_CMD_SZ) != NULL) {
+        if ((pt = sftpCmdArgs(msg, "reget")) != NULL) {
             resume = 1;
         }
+        else {
+            pt = sftpCmdArgs(msg, "get");
+        }
 
-        if ((pt = WSTRNSTR(msg, "get", MAX_CMD_SZ)) != NULL) {
+        if (pt != NULL) {
             int sz;
             char* f  = NULL;
             char* to = NULL;
-
-            pt += sizeof("get");
 
             sz = (int)WSTRLEN(pt);
             if (sz > 0 && pt[sz - 1] == '\n') pt[sz - 1] = '\0';
@@ -825,16 +838,18 @@ static int doCmds(func_args* args)
         }
 
 
-        if (WSTRNSTR(msg, "reput", MAX_CMD_SZ) != NULL) {
+        if ((pt = sftpCmdArgs(msg, "reput")) != NULL) {
             resume = 1;
         }
+        else {
+            pt = sftpCmdArgs(msg, "put");
+        }
 
-        if ((pt = WSTRNSTR(msg, "put", MAX_CMD_SZ)) != NULL) {
+        if (pt != NULL) {
             int sz;
             char* f  = NULL;
             char* to = NULL;
 
-            pt += sizeof("put");
             sz = (int)WSTRLEN(pt);
 
             if (sz > 0 && pt[sz - 1] == '\n') pt[sz - 1] = '\0';
@@ -935,13 +950,10 @@ static int doCmds(func_args* args)
             continue;
         }
 
-        /* lcd must be checked before cd so that WSTRNSTR
-         * does not match "cd" inside "lcd" */
+        if ((pt = sftpCmdArgs(msg, "lcd")) != NULL) {
     #ifndef WOLFSSH_FATFS /* WCHDIR not yet defined for FatFS */
-        if ((pt = WSTRNSTR(msg, "lcd", MAX_CMD_SZ)) != NULL) {
             int sz;
 
-            pt += sizeof("lcd");
             sz = (int)WSTRLEN(pt);
 
             if (sz > 0 && pt[sz - 1] == '\n') {
@@ -955,16 +967,20 @@ static int doCmds(func_args* args)
                     return -1;
                 }
             }
+    #else
+            if (SFTP_FPUTS(args, "lcd is not supported\n") < 0) {
+                err_msg("fputs error");
+                return -1;
+            }
+    #endif /* !WOLFSSH_FATFS */
             continue;
         }
-    #endif /* !WOLFSSH_FATFS */
 
-        if ((pt = WSTRNSTR(msg, "cd", MAX_CMD_SZ)) != NULL) {
+        if ((pt = sftpCmdArgs(msg, "cd")) != NULL) {
             WS_SFTP_FILEATRB atrb;
             int sz;
             char* f = NULL;
 
-            pt += sizeof("cd");
             sz = (int)WSTRLEN(pt);
 
             if (sz > 0 && pt[sz - 1] == '\n') pt[sz - 1] = '\0';
@@ -1023,13 +1039,12 @@ static int doCmds(func_args* args)
             continue;
         }
 
-        if ((pt = WSTRNSTR(msg, "chmod", MAX_CMD_SZ)) != NULL) {
+        if ((pt = sftpCmdArgs(msg, "chmod")) != NULL) {
             char* f = NULL;
             char* path;
             char  mode[WOLFSSH_MAX_OCTET_LEN];
             int   parseRet;
 
-            pt += sizeof("chmod");
             parseRet = sftpParseModeAndPath(pt, mode, &path, &f, workingDir);
             if (parseRet == 1) {
                 printf("error with getting mode\r\n");
@@ -1075,11 +1090,10 @@ static int doCmds(func_args* args)
             continue;
         }
 
-        if ((pt = WSTRNSTR(msg, "rmdir", MAX_CMD_SZ)) != NULL) {
+        if ((pt = sftpCmdArgs(msg, "rmdir")) != NULL) {
             int sz;
             char* f = NULL;
 
-            pt += sizeof("rmdir");
             sz = (int)WSTRLEN(pt);
 
             if (sz > 0 && pt[sz - 1] == '\n') pt[sz - 1] = '\0';
@@ -1132,11 +1146,10 @@ static int doCmds(func_args* args)
         }
 
 
-        if ((pt = WSTRNSTR(msg, "rm", MAX_CMD_SZ)) != NULL) {
+        if ((pt = sftpCmdArgs(msg, "rm")) != NULL) {
             int sz;
             char* f = NULL;
 
-            pt += sizeof("rm");
             sz = (int)WSTRLEN(pt);
 
             if (sz > 0 && pt[sz - 1] == '\n') pt[sz - 1] = '\0';
@@ -1188,14 +1201,13 @@ static int doCmds(func_args* args)
             continue;
         }
 
-        if ((pt = WSTRNSTR(msg, "rename", MAX_CMD_SZ)) != NULL) {
+        if ((pt = sftpCmdArgs(msg, "rename")) != NULL) {
             int sz;
             char* f   = NULL;
             char* fTo = NULL;
             char* to;
             int toSz;
 
-            pt += sizeof("rename");
             sz = (int)WSTRLEN(pt);
 
             if (sz > 0 && pt[sz - 1] == '\n') pt[sz - 1] = '\0';
@@ -1277,10 +1289,8 @@ static int doCmds(func_args* args)
 
         }
 
+        if (sftpCmdArgs(msg, "lls") != NULL) {
     #if !defined(NO_WOLFSSH_DIR) && !defined(WOLFSSH_FATFS)
-        /* lls must be checked before ls so that WSTRNSTR
-         * does not match "ls" inside "lls" */
-        if (WSTRNSTR(msg, "lls", MAX_CMD_SZ) != NULL) {
             char cwd[WOLFSSH_MAX_FILENAME];
             int llsErr = 0;
 
@@ -1381,13 +1391,19 @@ static int doCmds(func_args* args)
             if (llsErr) {
                 return -1;
             }
+    #else
+            if (SFTP_FPUTS(args, "lls is not supported\n") < 0) {
+                err_msg("fputs error");
+                return -1;
+            }
+    #endif /* !NO_WOLFSSH_DIR && !WOLFSSH_FATFS */
             continue;
         }
-    #endif /* !NO_WOLFSSH_DIR && !WOLFSSH_FATFS */
 
-        if (WSTRNSTR(msg, "ls", MAX_CMD_SZ) != NULL) {
+        if ((pt = sftpCmdArgs(msg, "ls")) != NULL) {
             WS_SFTPNAME* tmp;
             WS_SFTPNAME* current;
+            byte showSz = (WSTRNCMP(pt, "-s", 2) == 0);
 
             do {
                 while (ret == WS_REKEYING || ssh->error == WS_REKEYING) {
@@ -1403,7 +1419,7 @@ static int doCmds(func_args* args)
                     err == WS_REKEYING) &&
                     (current == NULL && err != WS_SUCCESS));
 
-            if (WSTRNSTR(msg, "-s", MAX_CMD_SZ) != NULL) {
+            if (showSz) {
                 char tmpStr[WOLFSSH_MAX_FILENAME];
                 XMEMSET(tmpStr, 0, WOLFSSH_MAX_FILENAME);
                 XSNPRINTF(tmpStr, WOLFSSH_MAX_FILENAME, "size in bytes, file name\n");
@@ -1415,7 +1431,7 @@ static int doCmds(func_args* args)
 
             tmp = current;
             while (tmp != NULL) {
-                if (WSTRNSTR(msg, "-s", MAX_CMD_SZ) != NULL) {
+                if (showSz) {
                     char tmpStr[WOLFSSH_MAX_FILENAME];
                     XSNPRINTF(tmpStr, WOLFSSH_MAX_FILENAME, "%lld, ",
                        (long long)(((long long)tmp->atrb.sz[1] << 32) | tmp->atrb.sz[0]));
@@ -1440,7 +1456,7 @@ static int doCmds(func_args* args)
         }
 
         /* display current working directory */
-        if (WSTRNSTR(msg, "pwd", MAX_CMD_SZ) != NULL) {
+        if (sftpCmdArgs(msg, "pwd") != NULL) {
             if (SFTP_FPUTS(args, workingDir) < 0 ||
                     SFTP_FPUTS(args, "\n") < 0) {
                 err_msg("fputs error");
@@ -1449,17 +1465,17 @@ static int doCmds(func_args* args)
             continue;
         }
 
-        if (WSTRNSTR(msg, "help", MAX_CMD_SZ) != NULL) {
+        if (sftpCmdArgs(msg, "help") != NULL) {
             ShowCommands();
             continue;
         }
 
-        if (WSTRNSTR(msg, "quit", MAX_CMD_SZ) != NULL) {
+        if (sftpCmdArgs(msg, "quit") != NULL) {
             quit = 1;
             continue;
         }
 
-        if (WSTRNSTR(msg, "exit", MAX_CMD_SZ) != NULL) {
+        if (sftpCmdArgs(msg, "exit") != NULL) {
             quit = 1;
             continue;
         }

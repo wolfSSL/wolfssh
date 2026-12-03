@@ -166,6 +166,24 @@ static int checkLsHasNoMycreat(void)
     return (WSTRNSTR(inBuf, "mycreat", sizeof(inBuf)) != NULL) ? 1 : 0;
 }
 
+/* each of these names holds another command's keyword; a dispatcher that
+ * matched the keyword inside the file name would run that command instead
+ * of the rm (getlog ran get, cdrom ran cd, tmkdir ran mkdir), leaving the
+ * file behind for this check to find */
+static int checkLsHasNoKeywordNames(void)
+{
+    static const char* names[] = { "getlog", "cdrom", "tmkdir" };
+    int i;
+
+    for (i = 0; i < (int)(sizeof(names) / sizeof(names[0])); i++) {
+        if (WSTRNSTR(inBuf, names[i], sizeof(inBuf)) != NULL) {
+            fprintf(stderr, "rm %s did not run: %s\n", names[i], inBuf);
+            return 1;
+        }
+    }
+    return 0;
+}
+
 static int checkCdNonexistent(void)
 {
     if (WSTRNSTR(inBuf, "Error changing directory",
@@ -258,6 +276,19 @@ static int checkChmodDirectory(void)
 }
 #endif /* !USE_WINDOWS_API && !WOLFSSH_FATFS && !WOLFSSH_ZEPHYR */
 
+#if defined(NO_WOLFSSH_DIR) || defined(WOLFSSH_FATFS)
+/* a command compiled out of this build must say so rather than fall through
+ * to another command; lcd used to reach the remote cd and lls the remote ls */
+static int checkNotSupported(void)
+{
+    if (WSTRNSTR(inBuf, "is not supported", sizeof(inBuf)) == NULL) {
+        fprintf(stderr, "expected not-supported message in %s\n", inBuf);
+        return 1;
+    }
+    return 0;
+}
+#endif /* NO_WOLFSSH_DIR || WOLFSSH_FATFS */
+
 #if !defined(NO_WOLFSSH_DIR) && !defined(WOLFSSH_FATFS)
 static int checkLlsHasConfigureAc(void)
 {
@@ -271,6 +302,7 @@ static int checkLlsHasConfigureAc(void)
 }
 #endif /* !NO_WOLFSSH_DIR && !WOLFSSH_FATFS */
 
+#ifndef WOLFSSH_FATFS
 static int checkLcdNonexistent(void)
 {
     if (WSTRNSTR(inBuf, "Error changing local directory",
@@ -281,6 +313,7 @@ static int checkLcdNonexistent(void)
     }
     return 0;
 }
+#endif /* !WOLFSSH_FATFS */
 
 #if !defined(NO_WOLFSSH_DIR) && !defined(WOLFSSH_FATFS) \
     && !defined(WOLFSSH_ZEPHYR)
@@ -319,6 +352,7 @@ static const SftpTestCmd cmds[] = {
      * Zephyr, POSIX). Failures are silently ignored since
      * the files may not exist. */
     { "rm a/configure.ac", NULL },
+    { "rmdir a/crlf",   NULL },
     { "rmdir a",        NULL },
     { "rm test-get",           NULL },
     { "rm test-get-2",         NULL },
@@ -328,11 +362,25 @@ static const SftpTestCmd cmds[] = {
     { "rm test-creat-tab",     NULL },
     { "rm test-creat-mtab",    NULL },
     { "rm mycreat",            NULL },
+    { "rm getlog",             NULL },
+    { "rm cdrom",              NULL },
+    { "rm tmkdir",             NULL },
 
     /* --- test sequence starts here --- */
     { "mkdir a",        NULL },
     { "cd a",           NULL },
     { "pwd",            checkPwdInA },
+    { "ls",             checkLsEmpty },
+    /* a CR ending a bare keyword, as from a CRLF script */
+    { "pwd\r",          checkPwdInA },
+    { "ls\r",           checkLsEmpty },
+    /* a CR ending an argument is not part of the path: each name made or
+     * removed with a CR must match the same name given without one */
+    { "mkdir crlf\r",   NULL },
+    { "rmdir crlf",     NULL },
+    { "ls",             checkLsEmpty },
+    { "mkdir crlf",     NULL },
+    { "rmdir crlf\r",   NULL },
     { "ls",             checkLsEmpty },
 #ifdef WOLFSSH_ZEPHYR
     { "put " CONFIG_WOLFSSH_SFTP_DEFAULT_DIR "/configure.ac", NULL },
@@ -376,6 +424,14 @@ static const SftpTestCmd cmds[] = {
     { "creat 0644 mycreat", NULL },
     { "rm mycreat",     NULL },
     { "ls",             checkLsHasNoMycreat },
+    /* every other keyword is anchored the same way */
+    { "creat 0644 getlog", NULL },
+    { "creat 0644 cdrom",  NULL },
+    { "creat 0644 tmkdir", NULL },
+    { "rm getlog",      NULL },
+    { "rm cdrom",       NULL },
+    { "rm tmkdir",      NULL },
+    { "ls",             checkLsHasNoKeywordNames },
     /* leading whitespace and a tab separator both reach the creat handler;
      * a parse failure would skip creation silently (rm ignores a missing
      * file), so check each with ls before removing */
@@ -394,8 +450,14 @@ static const SftpTestCmd cmds[] = {
     { "cd /nonexistent_path_xyz", checkCdNonexistent },
 #if !defined(NO_WOLFSSH_DIR) && !defined(WOLFSSH_FATFS)
     { "lls",            checkLlsHasConfigureAc },
+#else
+    { "lls",            checkNotSupported },
 #endif
+#ifndef WOLFSSH_FATFS
     { "lcd /nonexistent_path_xyz", checkLcdNonexistent },
+#else
+    { "lcd /nonexistent_path_xyz", checkNotSupported },
+#endif
 #if !defined(NO_WOLFSSH_DIR) && !defined(WOLFSSH_FATFS) \
     && !defined(WOLFSSH_ZEPHYR)
     /* lcd into a subdirectory, verify with lls, then return.
