@@ -1361,7 +1361,12 @@ struct WOLFSSH {
     /* alter base path instead of using chdir */
     char* scpBasePathDynamic;     /* dynamic base path */
     word32 scpBasePathSz;
+    char*  scpRequestName;        /* file name a client download expects,
+                                   * dynamic; NULL when not checked */
     byte   scpIsRecursive;        /* recursive transfer requested */
+    byte   scpTargetIsDir;        /* scp -d: the target must be a directory */
+    byte   scpRenamedRoot;        /* sink: a recursive root took the local
+                                   * name */
     byte   scpRequestType;        /* directory or single file */
     byte   scpMsgType;
     byte   scpPeerWarned;         /* sink read a warning record */
@@ -1388,6 +1393,7 @@ struct WOLFSSH {
     byte   scpNoProgress;         /* send callback already handed back 0 bytes
                                    * with file data still outstanding */
     word32 scpDirDepth;           /* SCP nested NEW_DIR depth below base path */
+    word32 scpRecvDepth;          /* sink: D records not yet closed by an E */
 #ifdef WOLFSSL_NUCLEUS
     int    scpFd;            /* Nucleus fd for the default SCP receive cb */
 #endif
@@ -2288,6 +2294,9 @@ enum WS_MessageIdLimits {
 #ifndef NO_WOLFSSH_CLIENT
     WOLFSSH_API int wolfSSH_TestScpMakeCmd(const char* name, char dir,
             char** cmd, void* heap);
+    WOLFSSH_API int wolfSSH_TestScpCmdIsRecursive(const char* cmd);
+    WOLFSSH_API int wolfSSH_TestScpSetRequestName(WOLFSSH* ssh,
+            const char* src);
 #endif
 #endif /* WOLFSSH_SCP */
 #ifndef WOLFSSH_NO_DH
