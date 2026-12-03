@@ -1437,6 +1437,13 @@ static int doCmds(func_args* args)
             } while ((err == WS_WANT_READ || err == WS_WANT_WRITE ||
                     err == WS_REKEYING) &&
                     (current == NULL && err != WS_SUCCESS));
+            if (current == NULL && err != WS_SUCCESS) {
+                if (SFTP_FPUTS(args, "Error listing directory\n") < 0) {
+                    err_msg("fputs error");
+                    return -1;
+                }
+                continue;
+            }
 
             if (showSz) {
                 char tmpStr[WOLFSSH_MAX_FILENAME];

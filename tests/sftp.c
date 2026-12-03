@@ -206,6 +206,16 @@ static int checkLsHasNoKeywordNames(void)
     return 0;
 }
 
+/* a failed listing must say so, not look like an empty directory */
+static int checkLsError(void)
+{
+    if (WSTRNSTR(inBuf, "Error listing directory", sizeof(inBuf)) == NULL) {
+        fprintf(stderr, "ls: expected error not found in %s\n", inBuf);
+        return 1;
+    }
+    return 0;
+}
+
 static int checkCdNonexistent(void)
 {
     if (WSTRNSTR(inBuf, "Error changing directory",
@@ -388,6 +398,7 @@ static const SftpTestCmd cmds[] = {
     { "rm cdrom",              NULL },
     { "rm tmkdir",             NULL },
     { "rmdir ..dots",          NULL },
+    { "rmdir lsgone",          NULL },
 
     /* --- test sequence starts here --- */
     { "mkdir a",        NULL },
@@ -461,6 +472,12 @@ static const SftpTestCmd cmds[] = {
     { "ls",             checkLsEmpty },
     { "cd ..",          NULL },
     { "rmdir ..dots",   NULL },
+    /* listing a working directory removed from under the client fails */
+    { "mkdir lsgone",   NULL },
+    { "cd lsgone",      NULL },
+    { "rmdir ../lsgone", NULL },
+    { "ls",             checkLsError },
+    { "cd ..",          NULL },
     /* leading whitespace and a tab separator both reach the creat handler;
      * a parse failure would skip creation silently (rm ignores a missing
      * file), so check each with ls before removing */
