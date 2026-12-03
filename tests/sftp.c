@@ -87,6 +87,28 @@ static int checkPwdInA(void)
     return 0;
 }
 
+/* check that pwd output ends in /..dots: a name that only starts with two
+ * dots is a directory of its own, not a step up to the parent */
+static int checkPwdInDots(void)
+{
+    int i;
+    int len;
+
+    for (i = 0; i < (int)sizeof(inBuf); i++) {
+        if (inBuf[i] == '\n') {
+            inBuf[i] = '\0';
+            break;
+        }
+    }
+
+    len = (int)WSTRLEN(inBuf);
+    if (len < 7 || WSTRNCMP(inBuf + len - 7, "/..dots", 7) != 0) {
+        printf("unexpected pwd of %s, looking for /..dots\n", inBuf);
+        return -1;
+    }
+    return 0;
+}
+
 /* check that ls of empty dir shows only . and .. */
 static int checkLsEmpty(void)
 {
@@ -364,6 +386,7 @@ static const SftpTestCmd cmds[] = {
     { "rm getlog",             NULL },
     { "rm cdrom",              NULL },
     { "rm tmkdir",             NULL },
+    { "rmdir ..dots",          NULL },
 
     /* --- test sequence starts here --- */
     { "mkdir a",        NULL },
@@ -423,6 +446,12 @@ static const SftpTestCmd cmds[] = {
     { "rm cdrom",       NULL },
     { "rm tmkdir",      NULL },
     { "ls",             checkLsHasNoKeywordNames },
+    { "mkdir ..dots",   NULL },
+    { "cd ..dots",      NULL },
+    { "pwd",            checkPwdInDots },
+    { "ls",             checkLsEmpty },
+    { "cd ..",          NULL },
+    { "rmdir ..dots",   NULL },
     /* leading whitespace and a tab separator both reach the creat handler;
      * a parse failure would skip creation silently (rm ignores a missing
      * file), so check each with ls before removing */

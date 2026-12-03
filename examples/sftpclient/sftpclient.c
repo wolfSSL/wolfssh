@@ -333,8 +333,9 @@ static void clean_path(char* path)
             if (path[i] == '/') {
                 int z;
 
-                /* if next two chars are .. then delete */
-                if (path[i+1] == '.' && path[i+2] == '.') {
+                /* if the next component is exactly .. then delete */
+                if (path[i+1] == '.' && path[i+2] == '.' &&
+                        (path[i+3] == '/' || path[i+3] == '\0')) {
                     enIdx = i + 3;
 
                     /* start at one char before / and retrace path */
