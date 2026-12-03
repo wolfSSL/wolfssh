@@ -1744,7 +1744,8 @@ static int wolfSSH_SFTP_RecvRealPath(WOLFSSH* ssh, int reqId, byte* data,
                 "Real Path Error");
         return (ret == WS_SUCCESS) ? WS_BUFFER_E : ret;
     }
-    WMEMCPY(r, str, rSz);
+    if (rSz > 0)
+        WMEMCPY(r, str, rSz);
     r[rSz] = '\0';
     WLOG(WS_LOG_SFTP, "Real Path Request = %s", r);
 
@@ -2239,7 +2240,8 @@ static int GetAndCleanPath(WOLFSSH* ssh,
 
     if (sz >= sizeof r)
         return WS_BUFFER_E;
-    WMEMCPY(r, data, sz);
+    if (sz > 0)
+        WMEMCPY(r, data, sz);
     r[sz] = '\0';
 
     ret = wolfSSH_RealPath(SFTP_StartPath(ssh), r, s, sSz);
@@ -2444,6 +2446,11 @@ int wolfSSH_SFTP_RecvRMDIR(WOLFSSH* ssh, int reqId, byte* data, word32 maxSz)
 
     if (GetStringRef(&strSz, &str, data, maxSz, &idx) != WS_SUCCESS) {
         return SFTP_SendBadMessage(ssh, reqId);
+    }
+
+    if (strSz == 0 || str[0] == '\0') {
+        rc = SFTP_SendStatus(ssh, WOLFSSH_FTP_NOFILE, reqId, "No such file");
+        return (rc == WS_SUCCESS) ? WS_BAD_FILE_E : rc;
     }
 
     ret = GetAndCleanPath(ssh, str, strSz, dir, sizeof(dir));
