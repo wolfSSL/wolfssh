@@ -1518,6 +1518,9 @@ struct WOLFSSH {
 #endif
 #ifdef WOLFSSH_SFTP
     word32 reqId;
+    int    sftpNameStatus; /* how the last NAME request ended: its STATUS
+                            * code, or EOF for an empty NAME, so a READDIR
+                            * can tell the end of a listing from failure */
     byte   sftpState;
     byte   realState;
     byte   sftpInt;
