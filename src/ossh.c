@@ -524,6 +524,59 @@ int GetOpenSshPublicKey(WS_KeySignature *key,
 
 #endif /* WOLFSSH_TPM || WOLFSSH_AGENT */
 
+/* The cipher and KDF protecting an OpenSSH private key. */
+typedef struct OsshKdf {
+    byte cipherId;
+    byte kdfId;
+    const byte* salt; /* bcrypt */
+    word32 saltSz;
+    word32 rounds;
+} OsshKdf;
+
+/*
+ * Reads an OpenSSH key's ciphername, kdfname and kdfoptions, leaving
+ * *idx after them. As in OpenSSH, an unknown name is unsupported, and a
+ * cipher without a KDF or a KDF without a cipher is a bad format. The
+ * bcrypt options must hold exactly a salt and a rounds count.
+ */
+static int GetOpenSshKeyKdf(OsshKdf* kdf,
+        const byte* buf, word32 len, word32* idx)
+{
+    const byte* str = NULL;
+    const byte* opts = NULL;
+    word32 strSz = 0, optsSz = 0, optsIdx = 0;
+    int ret;
+
+    ret = GetStringRef(&strSz, &str, buf, len, idx); /* ciphername */
+    if (ret == WS_SUCCESS) {
+        kdf->cipherId = NameToId((const char*)str, strSz);
+        ret = GetStringRef(&strSz, &str, buf, len, idx); /* kdfname */
+    }
+    if (ret == WS_SUCCESS) {
+        kdf->kdfId = NameToId((const char*)str, strSz);
+        ret = GetStringRef(&optsSz, &opts, buf, len, idx); /* kdfoptions */
+    }
+    if (ret == WS_SUCCESS) {
+        if (kdf->cipherId == ID_UNKNOWN
+                || (kdf->kdfId != ID_NONE && kdf->kdfId != ID_KDF_BCRYPT)) {
+            ret = WS_UNIMPLEMENTED_E;
+        }
+        else if ((kdf->cipherId == ID_NONE) != (kdf->kdfId == ID_NONE)) {
+            ret = WS_KEY_FORMAT_E;
+        }
+    }
+    if (ret == WS_SUCCESS && kdf->kdfId == ID_KDF_BCRYPT) {
+        ret = GetStringRef(&kdf->saltSz, &kdf->salt, opts, optsSz, &optsIdx);
+        if (ret == WS_SUCCESS)
+            ret = GetUint32(&kdf->rounds, opts, optsSz, &optsIdx);
+        if (ret == WS_SUCCESS && optsIdx != optsSz)
+            ret = WS_KEY_FORMAT_E;
+    }
+
+    return ret;
+}
+
+
 /*
  * Decodes an OpenSSH format key.
  */
@@ -533,8 +586,11 @@ int GetOpenSshKey(WS_KeySignature *key,
     const char AuthMagic[] = "openssh-key-v1";
     const word32 authMagicSz = (word32)WSTRLEN(AuthMagic) + 1; /* incl NUL */
     const byte* str = NULL;
+    OsshKdf kdf;
     word32 keyCount = 0, strSz, i;
     int ret = WS_SUCCESS;
+
+    WMEMSET(&kdf, 0, sizeof(kdf));
 
     if (len < authMagicSz || WMEMCMP(AuthMagic, buf, authMagicSz) != 0) {
         ret = WS_KEY_AUTH_MAGIC_E;
@@ -542,14 +598,12 @@ int GetOpenSshKey(WS_KeySignature *key,
 
     if (ret == WS_SUCCESS) {
         *idx += (word32)WSTRLEN(AuthMagic) + 1;
-        ret = GetSkip(buf, len, idx); /* ciphername */
+        ret = GetOpenSshKeyKdf(&kdf, buf, len, idx);
     }
 
-    if (ret == WS_SUCCESS)
-        ret = GetSkip(buf, len, idx); /* kdfname */
-
-    if (ret == WS_SUCCESS)
-        ret = GetSkip(buf, len, idx); /* kdfoptions */
+    /* Decrypting the private section is not supported yet. */
+    if (ret == WS_SUCCESS && kdf.cipherId != ID_NONE)
+        ret = WS_UNIMPLEMENTED_E;
 
     if (ret == WS_SUCCESS)
         ret = GetUint32(&keyCount, buf, len, idx); /* key count */

@@ -1840,7 +1840,8 @@ static int test_IdentifyOpenSshKeyUnknownName(void)
 #endif /* WOLFSSH_TEST_INTERNAL */
 
 
-#if defined(WOLFSSH_TEST_INTERNAL) && !defined(WOLFSSH_NO_ED25519)
+#if defined(WOLFSSH_TEST_INTERNAL) && \
+    (!defined(WOLFSSH_NO_ED25519) || !defined(WOLFSSH_NO_AES_CTR))
 static word32 OsshTest_PutString(byte* out, const byte* s, word32 sSz)
 {
     out[0] = (byte)(sSz >> 24);
@@ -1851,7 +1852,87 @@ static word32 OsshTest_PutString(byte* out, const byte* s, word32 sSz)
         WMEMCPY(out + UINT32_SZ, s, sSz);
     return UINT32_SZ + sSz;
 }
+#endif
 
+
+#if defined(WOLFSSH_TEST_INTERNAL) && !defined(WOLFSSH_NO_AES_CTR)
+/* GetOpenSshKey reads the cipher and KDF from a key's header. An
+ * encrypted key or an unknown name is WS_UNIMPLEMENTED_E, a cipher and
+ * KDF that disagree on "none" are WS_KEY_FORMAT_E, and bcrypt needs a
+ * salt and rounds and nothing more. Every case stops in the header, so
+ * the blob ends after kdfoptions. */
+static int test_OpenSshKeyKdfHeader(void)
+{
+    static const char magic[] = "openssh-key-v1";
+    static const byte bcryptOpts[] = {
+        0x00, 0x00, 0x00, 0x10,                         /* salt */
+        0x6f, 0x3e, 0x2a, 0x91, 0x0c, 0x55, 0xd7, 0x18,
+        0xa4, 0x7b, 0x33, 0xe0, 0x9f, 0x12, 0xc6, 0x48,
+        0x00, 0x00, 0x00, 0x10,                         /* rounds */
+        0x00                                            /* extra */
+    };
+    #define OPTS_SZ (sizeof(bcryptOpts) - 1) /* without the extra byte */
+    static const struct {
+        const char* name;
+        const char* cipher;
+        const char* kdf;
+        word32 optsSz;
+        int expect;
+    } cases[] = {
+        { "aes256-ctr with bcrypt", "aes256-ctr", "bcrypt",
+          OPTS_SZ, WS_UNIMPLEMENTED_E },
+        { "unknown cipher", "foo-ctr", "bcrypt",
+          OPTS_SZ, WS_UNIMPLEMENTED_E },
+        { "unknown kdf", "aes256-ctr", "scrypt",
+          OPTS_SZ, WS_UNIMPLEMENTED_E },
+        { "cipher without kdf", "aes256-ctr", "none",
+          0, WS_KEY_FORMAT_E },
+        { "kdf without cipher", "none", "bcrypt",
+          OPTS_SZ, WS_KEY_FORMAT_E },
+        { "bcrypt, no options", "aes256-ctr", "bcrypt",
+          0, WS_BUFFER_E },
+        { "bcrypt, short salt", "aes256-ctr", "bcrypt",
+          UINT32_SZ + 8, WS_BUFFER_E },
+        { "bcrypt, no rounds", "aes256-ctr", "bcrypt",
+          OPTS_SZ - UINT32_SZ, WS_BUFFER_E },
+        { "bcrypt, byte after rounds", "aes256-ctr", "bcrypt",
+          OPTS_SZ + 1, WS_KEY_FORMAT_E },
+    };
+    byte blob[128];
+    WS_KeySignature keySig;
+    word32 blobSz, idx, i;
+    int ret, result = 0;
+
+    for (i = 0; i < (word32)(sizeof(cases) / sizeof(cases[0])); i++) {
+        WMEMCPY(blob, magic, sizeof(magic));
+        blobSz = sizeof(magic);
+        blobSz += OsshTest_PutString(blob + blobSz,
+                (const byte*)cases[i].cipher,
+                (word32)WSTRLEN(cases[i].cipher));
+        blobSz += OsshTest_PutString(blob + blobSz,
+                (const byte*)cases[i].kdf, (word32)WSTRLEN(cases[i].kdf));
+        blobSz += OsshTest_PutString(blob + blobSz, bcryptOpts,
+                cases[i].optsSz);
+
+        WMEMSET(&keySig, 0, sizeof(keySig));
+        keySig.keyId = ID_NONE;
+        idx = 0;
+        ret = GetOpenSshKey(&keySig, blob, blobSz, &idx);
+        if (ret != cases[i].expect) {
+            printf("OpenSshKeyKdfHeader: %s: ret %d, expected %d\n",
+                    cases[i].name, ret, cases[i].expect);
+            result = -1730;
+        }
+        wolfSSH_KEY_clean(&keySig);
+    }
+
+    #undef OPTS_SZ
+    return result;
+}
+#endif /* WOLFSSH_TEST_INTERNAL && !WOLFSSH_NO_AES_CTR */
+
+
+#if defined(WOLFSSH_TEST_INTERNAL) && !defined(WOLFSSH_NO_ED25519)
 /* Build an unencrypted openssh-key-v1 Ed25519 key. The private section
  * is the checkints, the key and an empty comment (131 bytes) followed by
  * tail, so the caller controls the padding. privSz shortens the k||ENC(A)
@@ -33171,6 +33252,12 @@ int wolfSSH_UnitTest(int argc, char** argv)
 #ifdef WOLFSSH_TEST_INTERNAL
     unitResult = test_IdentifyOpenSshKeyUnknownName();
     printf("IdentifyOpenSshKeyUnknownName: %s\n",
+            (unitResult == 0 ? "SUCCESS" : "FAILED"));
+    testResult = testResult || unitResult;
+#endif
+#if defined(WOLFSSH_TEST_INTERNAL) && !defined(WOLFSSH_NO_AES_CTR)
+    unitResult = test_OpenSshKeyKdfHeader();
+    printf("OpenSshKeyKdfHeader: %s\n",
             (unitResult == 0 ? "SUCCESS" : "FAILED"));
     testResult = testResult || unitResult;
 #endif
