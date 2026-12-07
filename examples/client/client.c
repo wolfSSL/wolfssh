@@ -1246,10 +1246,14 @@ THREAD_RETURN WOLFSSH_THREAD client_test(void* args)
         ret = NonBlockSSH_connect(ssh);
     ClientClearPassword();
     if (ret != WS_SUCCESS) {
+        char errMsg[128];
+
+        WSNPRINTF(errMsg, sizeof(errMsg), "Couldn't connect SSH stream: %s.",
+                wolfSSH_ErrorToName(wolfSSH_get_error(ssh)));
         ClientFreeBuffers(pubKeyName, privKeyName, NULL);
         wolfSSH_free(ssh);
         wolfSSH_CTX_free(ctx);
-        err_sys("Couldn't connect SSH stream.");
+        err_sys(errMsg);
     }
 
 #if !defined(SINGLE_THREADED) && !defined(WOLFSSL_NUCLEUS) && \
