@@ -606,6 +606,9 @@ const char* GetErrorString(int err)
         case WS_CERT_KEY_USAGE_E:
             return "certificate key usage does not permit SSH use";
 
+        case WS_CHANREQ_FAILED:
+            return "peer refused channel request";
+
         case WS_AUTH_PENDING:
             return "userauth is still pending (callback would block)";
 
@@ -14762,7 +14765,7 @@ static int DoChannelFailure(WOLFSSH* ssh, byte* buf, word32 len, word32* idx)
 
     if (ret == WS_SUCCESS) {
         WLOG(WS_LOG_DEBUG, "  channelId = %u", channelId);
-        ret = WS_CHANOPEN_FAILED;
+        ret = WS_CHANREQ_FAILED;
     }
 
     WLOG(WS_LOG_DEBUG, "Leaving DoChannelFailure(), ret = %d", ret);
