@@ -6445,11 +6445,11 @@ static int test_DoChannelFailure(void)
     if (ret != WS_INVALID_CHANID) { result = -531; goto done; }
     if (idx != 4) { result = -534; goto done; }
 
-    /* Happy path -> WS_CHANOPEN_FAILED */
+    /* Happy path -> WS_CHANREQ_FAILED */
     idx = 0;
     ret = wolfSSH_TestDoChannelFailure(ssh, (byte*)payOk,
                                        (word32)sizeof(payOk), &idx);
-    if (ret != WS_CHANOPEN_FAILED) { result = -532; goto done; }
+    if (ret != WS_CHANREQ_FAILED) { result = -532; goto done; }
     if (idx != 4) { result = -535; goto done; }
 
 done:
