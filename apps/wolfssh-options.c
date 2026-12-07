@@ -143,6 +143,18 @@ int main(void)
     printf("FPKI_PROFILE\n");
 #endif
 
+    /* An RSA host key is advertised; same test as RefreshPublicKeyAlgo(). */
+#if !defined(WOLFSSH_NO_RSA) && \
+        (!defined(WOLFSSH_NO_RSA_SHA2_512) || \
+         !defined(WOLFSSH_NO_RSA_SHA2_256) || \
+         (defined(WOLFSSH_NO_SHA1_SOFT_DISABLE) && \
+          !defined(WOLFSSH_NO_SSH_RSA_SHA1)))
+    printf("RSA\n");
+#endif
+#ifndef WOLFSSH_NO_ECDSA_SHA2_NISTP256
+    printf("ECDSA_NISTP256\n");
+#endif
+
     /* PQC Options */
 #ifndef WOLFSSH_NO_MLDSA
     printf("MLDSA\n");

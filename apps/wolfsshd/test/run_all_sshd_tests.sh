@@ -47,6 +47,7 @@ extra_test_cases=(
  "sshd_permitroot_forced_cmd.sh"
  "sshd_long_shell_test.sh"
  "strictmodes_hostkey_negative"
+ "no_usable_hostkey_negative"
  "upn_unenforceable_negative"
  "sshd_login_grace_test.sh"
  "sshd_privdrop_fail_test.sh"
@@ -57,6 +58,7 @@ extra_test_cases=(
  "sshd_x509_test.sh"
  "sshd_x509_upn_fail.sh"
  "sshd_mldsa_composite_test.sh"
+ "sshd_multi_hostkey_test.sh"
  "sshd_ossh_cert_test.sh"
 )
 
@@ -394,8 +396,9 @@ run_test() {
 # wolfSSHd refuse to start. The host private key is a secret loaded through the
 # secure gate (getBufferFromFile/wolfSSHD_OpenSecureFile in SetupCTX), which is
 # always enforced and independent of StrictModes, so this config sets
-# "StrictModes no" to prove the gate still rejects. Runs without sudo: privilege
-# separation is off and a high port is used, so no root is needed.
+# "StrictModes no" to prove the gate still rejects. A valid key listed first
+# must not save it. Runs without sudo: privilege separation is off and a high
+# port is used, so no root is needed.
 run_strictmodes_negative_test() {
     if should_skip "strictmodes_hostkey_negative"; then
         return
@@ -412,10 +415,13 @@ run_strictmodes_negative_test() {
     # A local copy of the host key, made group/world readable.
     cp ../../../keys/server-key.pem strictmodes_hostkey.pem
     chmod 644 strictmodes_hostkey.pem
+    cp ../../../keys/server-key.pem strictmodes_goodkey.pem
+    chmod 600 strictmodes_goodkey.pem
     cat <<EOF > sshd_config_test_strictmodes
 Port $STRICTMODES_PORT
 StrictModes no
 UsePrivilegeSeparation no
+HostKey strictmodes_goodkey.pem
 HostKey strictmodes_hostkey.pem
 EOF
     rm -f strictmodes_log.txt
@@ -427,18 +433,62 @@ EOF
         TIMEOUT="timeout 30"
     fi
     $TIMEOUT ../wolfsshd -D -d -f sshd_config_test_strictmodes -E strictmodes_log.txt
+    STRICTMODES_STATUS=$?
     TOTAL=$((TOTAL+1))
-    if grep -q "group or world readable" strictmodes_log.txt; then
+    # It must exit on its own with an error; 124 is timeout killing a server.
+    if [ "$STRICTMODES_STATUS" -ne 0 ] && [ "$STRICTMODES_STATUS" -ne 124 ] && \
+            grep -q "group or world readable" strictmodes_log.txt; then
         printf "PASSED\n"
         PASSED=$((PASSED+1))
     else
         printf "FAILED!\n"
         cat strictmodes_log.txt
-        rm -f strictmodes_hostkey.pem sshd_config_test_strictmodes strictmodes_log.txt
+        rm -f strictmodes_hostkey.pem strictmodes_goodkey.pem \
+            sshd_config_test_strictmodes strictmodes_log.txt
         stop_wolfsshd
         exit 1
     fi
-    rm -f strictmodes_hostkey.pem sshd_config_test_strictmodes strictmodes_log.txt
+    rm -f strictmodes_hostkey.pem strictmodes_goodkey.pem \
+        sshd_config_test_strictmodes strictmodes_log.txt
+}
+
+# Negative test: when every HostKey is skipped, here a missing file and an
+# OpenSSH-format RSA key, wolfSSHd must exit instead of serving with no host key.
+# It exits before listening, so it can share the StrictModes port.
+run_no_usable_hostkey_negative_test() {
+    if should_skip "no_usable_hostkey_negative"; then
+        return
+    fi
+    printf "No usable host key negative test ... "
+    cp ../../../keys/id_rsa nousable_hostkey
+    chmod 600 nousable_hostkey
+    cat <<EOF > sshd_config_test_nousable
+Port $STRICTMODES_PORT
+StrictModes no
+UsePrivilegeSeparation no
+HostKey nousable_missing.pem
+HostKey nousable_hostkey
+EOF
+    rm -f nousable_log.txt
+    TIMEOUT=""
+    if command -v timeout >/dev/null 2>&1; then
+        TIMEOUT="timeout 30"
+    fi
+    $TIMEOUT ../wolfsshd -D -d -f sshd_config_test_nousable -E nousable_log.txt
+    NOUSABLE_STATUS=$?
+    TOTAL=$((TOTAL+1))
+    if [ "$NOUSABLE_STATUS" -ne 0 ] && [ "$NOUSABLE_STATUS" -ne 124 ] && \
+            grep -q "No usable host key loaded" nousable_log.txt; then
+        printf "PASSED\n"
+        PASSED=$((PASSED+1))
+    else
+        printf "FAILED!\n"
+        cat nousable_log.txt
+        rm -f nousable_hostkey sshd_config_test_nousable nousable_log.txt
+        stop_wolfsshd
+        exit 1
+    fi
+    rm -f nousable_hostkey sshd_config_test_nousable nousable_log.txt
 }
 
 # Negative test: on a build that cannot enforce AuthorizedUPNDomains (wolfSSL
@@ -775,6 +825,7 @@ local_sshd_tests=(
  "sshd_permitroot_forced_cmd.sh"
  "sshd_long_shell_test.sh"
  "strictmodes_hostkey_negative"
+ "no_usable_hostkey_negative"
  "upn_unenforceable_negative"
  "sshd_login_grace_test.sh"
  "sshd_privdrop_fail_test.sh"
@@ -787,6 +838,7 @@ if [ "$USING_LOCAL_HOST" == 1 ]; then
     for test in "${local_sshd_tests[@]}"; do
         case "$test" in
             strictmodes_hostkey_negative) run_strictmodes_negative_test ;;
+            no_usable_hostkey_negative) run_no_usable_hostkey_negative_test ;;
             upn_unenforceable_negative) run_upn_unenforceable_negative_test ;;
             *) run_test "$test" ;;
         esac
@@ -836,6 +888,22 @@ elif matches "sshd_mldsa_composite_test.sh"; then
         stop_wolfsshd
     else
         printf "sshd_mldsa_composite_test.sh ... SKIPPED\n"
+        TOTAL=$((TOTAL+1))
+        SKIPPED=$((SKIPPED+1))
+    fi
+fi
+
+# Several HostKey lines; the test expects both an RSA and a P-256 key served.
+if [ "$USING_LOCAL_HOST" != 1 ]; then
+    skip_local_only "sshd_multi_hostkey_test.sh"
+elif matches "sshd_multi_hostkey_test.sh"; then
+    if wolfssh_has RSA && wolfssh_has ECDSA_NISTP256; then
+        start_wolfsshd "sshd_config_test_multi_hostkey"
+        run_test "sshd_multi_hostkey_test.sh"
+        printf "Shutting down test wolfSSHd\n"
+        stop_wolfsshd
+    else
+        printf "sshd_multi_hostkey_test.sh ... SKIPPED\n"
         TOTAL=$((TOTAL+1))
         SKIPPED=$((SKIPPED+1))
     fi

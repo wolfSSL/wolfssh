@@ -2687,6 +2687,96 @@ static int test_ConfigFree(void)
     return ret;
 }
 
+/* Each HostKey line adds a key, as in OpenSSH; -h replaces the list. */
+static int test_ConfigHostKeyList(void)
+{
+    int ret = WS_SUCCESS;
+    word32 i;
+    WOLFSSHD_CONFIG* head;
+    WOLFSSHD_CONFIG* conf;
+    WOLFSSHD_CONFIG* match = NULL;
+
+    head = wolfSSHD_ConfigNew(NULL);
+    if (head == NULL)
+        ret = WS_MEMORY_E;
+    conf = head;
+
+#define PCL(s) ParseConfigLine(&conf, s, (int)WSTRLEN(s), 0)
+    if (ret == WS_SUCCESS) ret = PCL("HostKey /etc/ssh/ssh_host_rsa_key");
+    if (ret == WS_SUCCESS) ret = PCL("HostKey /etc/ssh/ssh_host_ed25519_key");
+    if (ret == WS_SUCCESS) {
+        Log("    Testing scenario: two HostKey lines keep both, in order.");
+        ret = CheckScenario(
+            wolfSSHD_ConfigGetHostKeyFile(head) != NULL &&
+            XSTRCMP(wolfSSHD_ConfigGetHostKeyFile(head),
+                    "/etc/ssh/ssh_host_rsa_key") == 0 &&
+            wolfSSHD_ConfigGetHostKeyFileAt(head, 1) != NULL &&
+            XSTRCMP(wolfSSHD_ConfigGetHostKeyFileAt(head, 1),
+                    "/etc/ssh/ssh_host_ed25519_key") == 0 &&
+            wolfSSHD_ConfigGetHostKeyFileAt(head, 2) == NULL);
+    }
+
+    if (ret == WS_SUCCESS) ret = PCL("Match User alice");
+#undef PCL
+    if (ret == WS_SUCCESS) {
+        match = wolfSSHD_GetUserConf(head, "alice", NULL, 0, NULL, NULL,
+                                     NULL, NULL, NULL);
+        if (match == NULL)
+            ret = WS_FATAL_ERROR;
+    }
+    if (ret == WS_SUCCESS) {
+        Log("    Testing scenario: a resolved Match config keeps every "
+            "HostKey.");
+        ret = CheckScenario(
+            wolfSSHD_ConfigGetHostKeyFileAt(match, 1) != NULL &&
+            XSTRCMP(wolfSSHD_ConfigGetHostKeyFileAt(match, 1),
+                    "/etc/ssh/ssh_host_ed25519_key") == 0 &&
+            wolfSSHD_ConfigGetHostKeyFileAt(match, 2) == NULL);
+    }
+
+    if (ret == WS_SUCCESS) {
+        Log("    Testing scenario: setting a listed host key keeps only it.");
+        ret = wolfSSHD_ConfigSetHostKeyFile(head,
+                wolfSSHD_ConfigGetHostKeyFileAt(head, 1));
+        if (ret == WS_SUCCESS) {
+            ret = CheckScenario(
+                XSTRCMP(wolfSSHD_ConfigGetHostKeyFile(head),
+                        "/etc/ssh/ssh_host_ed25519_key") == 0 &&
+                wolfSSHD_ConfigGetHostKeyFileAt(head, 1) == NULL);
+        }
+    }
+
+    if (ret == WS_SUCCESS) {
+        Log("    Testing scenario: setting a host key replaces the list.");
+        ret = wolfSSHD_ConfigSetHostKeyFile(head, "/tmp/host_key");
+        if (ret == WS_SUCCESS) {
+            ret = CheckScenario(
+                XSTRCMP(wolfSSHD_ConfigGetHostKeyFile(head),
+                        "/tmp/host_key") == 0 &&
+                wolfSSHD_ConfigGetHostKeyFileAt(head, 1) == NULL);
+        }
+    }
+
+    if (ret == WS_SUCCESS) {
+        Log("    Testing scenario: more than WOLFSSHD_MAX_HOST_KEYS refused.");
+        for (i = 1; ret == WS_SUCCESS && i < WOLFSSHD_MAX_HOST_KEYS; i++) {
+            ret = wolfSSHD_ConfigAddHostKeyFile(head, "/tmp/host_key");
+        }
+        if (ret == WS_SUCCESS) {
+            ret = CheckScenario(wolfSSHD_ConfigAddHostKeyFile(head,
+                    "/tmp/host_key") == WS_BAD_ARGUMENT &&
+                wolfSSHD_ConfigGetHostKeyFileAt(head,
+                    WOLFSSHD_MAX_HOST_KEYS - 1) != NULL &&
+                wolfSSHD_ConfigGetHostKeyFileAt(head,
+                    WOLFSSHD_MAX_HOST_KEYS) == NULL);
+        }
+    }
+
+    wolfSSHD_ConfigFree(match);
+    wolfSSHD_ConfigFree(head);
+    return ret;
+}
+
 #if defined(WOLFSSH_HAVE_LIBCRYPT) || defined(WOLFSSH_HAVE_LIBLOGIN)
 /* Negative-path coverage for CheckPasswordHashUnix to prevent mutation of
  * the ConstantCompare clause.
@@ -7314,6 +7404,74 @@ static int smReadAhead(const char* path, WUID_T ownerUid, int rejectReadable,
     return ret;
 }
 
+/* wolfSSHD_FileMissing() decides whether a HostKey is skipped or stops
+ * startup, so only a path with nothing at it may count as missing. */
+static int test_FileMissing(void)
+{
+    int ret = WS_SUCCESS;
+    char base[] = "/tmp/wolfsshd_fmXXXXXX";
+    char file[64] = "";
+    char missing[64] = "";
+    char noParent[64] = "";
+    char notDir[64] = "";
+    char dangling[64] = "";
+    FILE* f = NULL;
+
+    if (mkdtemp(base) == NULL) {
+        Log("    mkdtemp failed.\n");
+        ret = WS_FATAL_ERROR;
+    }
+    if (ret == WS_SUCCESS) {
+        snprintf(file, sizeof(file), "%s/key", base);
+        snprintf(missing, sizeof(missing), "%s/none", base);
+        snprintf(noParent, sizeof(noParent), "%s/none/key", base);
+        snprintf(notDir, sizeof(notDir), "%s/key/key", base);
+        snprintf(dangling, sizeof(dangling), "%s/dangling", base);
+        f = fopen(file, "w");
+        if (f == NULL) {
+            ret = WS_FATAL_ERROR;
+        }
+        else {
+            fclose(f);
+        }
+    }
+    if (ret == WS_SUCCESS && symlink(missing, dangling) != 0) {
+        Log("    symlink creation failed.\n");
+        ret = WS_FATAL_ERROR;
+    }
+
+    if (ret == WS_SUCCESS) {
+        Log("    Testing scenario: nothing at the path is missing.");
+        ret = CheckScenario(wolfSSHD_FileMissing(missing) == 1);
+    }
+    if (ret == WS_SUCCESS) {
+        Log("    Testing scenario: a missing parent directory is missing.");
+        ret = CheckScenario(wolfSSHD_FileMissing(noParent) == 1);
+    }
+    if (ret == WS_SUCCESS) {
+        Log("    Testing scenario: an existing file is not missing.");
+        ret = CheckScenario(wolfSSHD_FileMissing(file) == 0);
+    }
+    if (ret == WS_SUCCESS) {
+        Log("    Testing scenario: a dangling symlink is not missing.");
+        ret = CheckScenario(wolfSSHD_FileMissing(dangling) == 0);
+    }
+    if (ret == WS_SUCCESS) {
+        Log("    Testing scenario: a file used as a directory is not missing.");
+        ret = CheckScenario(wolfSSHD_FileMissing(notDir) == 0);
+    }
+    if (ret == WS_SUCCESS) {
+        Log("    Testing scenario: a NULL path is not missing.");
+        ret = CheckScenario(wolfSSHD_FileMissing(NULL) == 0);
+    }
+
+    unlink(dangling);
+    unlink(file);
+    rmdir(base);
+
+    return ret;
+}
+
 static int test_OpenSecretFileUnbuffered(void)
 {
     int ret = WS_SUCCESS;
@@ -8783,9 +8941,11 @@ const TEST_CASE testCases[] = {
     TEST_DECL(test_GetUserConfAuthKeysNone),
     TEST_DECL(test_ResolveAuthKeysPath),
     TEST_DECL(test_ConfigFree),
+    TEST_DECL(test_ConfigHostKeyList),
 #ifndef _WIN32
     TEST_DECL(test_OpenSecureFile),
     TEST_DECL(test_OpenSecretFileUnbuffered),
+    TEST_DECL(test_FileMissing),
     TEST_DECL(test_ConfigSavePID),
 #endif
     TEST_DECL(test_DetectPrivKeyFormat),

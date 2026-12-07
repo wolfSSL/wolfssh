@@ -1586,6 +1586,29 @@ int wolfSSHD_OpenSecureFile(const char* path, WUID_T ownerUid,
 #endif
 }
 
+int wolfSSHD_FileMissing(const char* path)
+{
+    int missing = 0;
+#ifndef _WIN32
+    struct stat st;
+
+    if (path != NULL && lstat(path, &st) != 0 && errno == ENOENT) {
+        missing = 1;
+    }
+#else
+    DWORD err;
+
+    if (path != NULL &&
+            GetFileAttributesA(path) == INVALID_FILE_ATTRIBUTES) {
+        err = GetLastError();
+        if (err == ERROR_FILE_NOT_FOUND || err == ERROR_PATH_NOT_FOUND) {
+            missing = 1;
+        }
+    }
+#endif
+    return missing;
+}
+
 /* wolfSSHD_OpenSecureFile() for a secret: the stream is unbuffered, so the
  * host key or shadow records are not left in a libc buffer that is freed
  * unwiped. Public files keep the buffered stream for their line scans. */

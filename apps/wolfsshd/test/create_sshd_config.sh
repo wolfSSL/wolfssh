@@ -22,6 +22,24 @@ AuthorizedKeysFile $PWD/authorized_keys_test
 
 EOF
 
+cat <<EOF > sshd_config_test_multi_hostkey
+Port $PORT
+Protocol 2
+LoginGraceTime 600
+PermitRootLogin yes
+PasswordAuthentication yes
+PermitEmptyPasswords no
+UsePrivilegeSeparation no
+UseDNS no
+HostKey $PWD/missing_host_key.pem
+HostKey $PWD/../../../keys/id_rsa
+HostKey $PWD/../../../keys/server-key-rsa.pem
+HostKey $PWD/../../../keys/server-key.pem
+HostKey $PWD/../../../keys/gretel-key-ecc.pem
+AuthorizedKeysFile $PWD/authorized_keys_test
+
+EOF
+
 cat <<EOF > sshd_config_test_mldsa
 Port $PORT
 Protocol 2

@@ -84,7 +84,7 @@ struct WOLFSSHD_CONFIG {
     char* banner;
     char* chrootDir;
     char* ciphers;
-    char* hostKeyFile;
+    char* hostKeyFile[WOLFSSHD_MAX_HOST_KEYS];
     char* hostCertFile;
     char* userCAKeysFile;
 #ifdef WOLFSSHD_WIN_STORE_CONFIG
@@ -110,6 +110,7 @@ struct WOLFSSHD_CONFIG {
      * than inheriting it. Drives the per keyword Match composition done by
      * wolfSSHD_GetUserConf. */
     word32 setMask;
+    word32 hostKeyFileSz;
     long  loginTimer;
     word16 port;
     byte usePrivilegeSeparation:2;
@@ -299,6 +300,7 @@ WOLFSSHD_CONFIG* wolfSSHD_ConfigNew(void* heap)
 static WOLFSSHD_CONFIG* wolfSSHD_ConfigCopy(WOLFSSHD_CONFIG* conf)
 {
     int ret = WS_SUCCESS;
+    word32 i;
     WOLFSSHD_CONFIG* newConf;
 
     newConf = wolfSSHD_ConfigNew(conf->heap);
@@ -321,10 +323,13 @@ static WOLFSSHD_CONFIG* wolfSSHD_ConfigCopy(WOLFSSHD_CONFIG* conf)
                                         newConf->heap);
         }
 
-        if (ret == WS_SUCCESS && conf->hostKeyFile) {
-            ret = CreateString(&newConf->hostKeyFile, conf->hostKeyFile,
-                                        (int)WSTRLEN(conf->hostKeyFile),
+        for (i = 0; ret == WS_SUCCESS && i < conf->hostKeyFileSz; i++) {
+            ret = CreateString(&newConf->hostKeyFile[i], conf->hostKeyFile[i],
+                                        (int)WSTRLEN(conf->hostKeyFile[i]),
                                         newConf->heap);
+            if (ret == WS_SUCCESS) {
+                newConf->hostKeyFileSz = i + 1;
+            }
         }
 
         if (ret == WS_SUCCESS && conf->hostKeyAlgos) {
@@ -451,6 +456,7 @@ void wolfSSHD_ConfigFree(WOLFSSHD_CONFIG* conf)
 {
     WOLFSSHD_CONFIG* current;
     void* heap;
+    word32 i;
 
     current = conf;
     while (current != NULL) {
@@ -464,7 +470,9 @@ void wolfSSHD_ConfigFree(WOLFSSHD_CONFIG* conf)
         FreeString(&current->hostKeyAlgos,  heap);
         FreeString(&current->listenAddress, heap);
         FreeString(&current->authKeysFile,  heap);
-        FreeString(&current->hostKeyFile,   heap);
+        for (i = 0; i < current->hostKeyFileSz; i++) {
+            FreeString(&current->hostKeyFile[i], heap);
+        }
         FreeString(&current->hostCertFile,   heap);
         FreeString(&current->pidFile,        heap);
         FreeString(&current->userCAKeysFile,  heap);
@@ -1545,7 +1553,7 @@ static int HandleConfigOption(WOLFSSHD_CONFIG** conf, int opt,
             /* TODO: Add logic to check if file exists? */
             ret = CheckNotInMatch(*conf, "HostKey");
             if (ret == WS_SUCCESS) {
-                ret = wolfSSHD_ConfigSetHostKeyFile(*conf, value);
+                ret = wolfSSHD_ConfigAddHostKeyFile(*conf, value);
             }
         #ifdef WOLFSSH_IGNORE_UNKNOWN_CONFIG
             else if (*conf != NULL) {
@@ -1943,6 +1951,7 @@ static int ComposeString(char** dst, const char* src, void* heap)
 static int ConfigComposeFrom(WOLFSSHD_CONFIG* dst, const WOLFSSHD_CONFIG* src)
 {
     int ret = WS_SUCCESS;
+    word32 i;
     word32 take = src->setMask & ~dst->setMask;
 
     if (take & OPT_BIT(OPT_AUTH_KEYS_FILE)) {
@@ -1957,7 +1966,10 @@ static int ConfigComposeFrom(WOLFSSHD_CONFIG* dst, const WOLFSSHD_CONFIG* src)
         ret = ComposeString(&dst->chrootDir, src->chrootDir, dst->heap);
     }
     if (ret == WS_SUCCESS && (take & OPT_BIT(OPT_HOST_KEY))) {
-        ret = ComposeString(&dst->hostKeyFile, src->hostKeyFile, dst->heap);
+        ret = wolfSSHD_ConfigSetHostKeyFile(dst, NULL);
+        for (i = 0; ret == WS_SUCCESS && i < src->hostKeyFileSz; i++) {
+            ret = wolfSSHD_ConfigAddHostKeyFile(dst, src->hostKeyFile[i]);
+        }
     }
     if (ret == WS_SUCCESS && (take & OPT_BIT(OPT_HOST_CERT))) {
         ret = ComposeString(&dst->hostCertFile, src->hostCertFile, dst->heap);
@@ -2238,10 +2250,16 @@ char* wolfSSHD_ConfigGetChroot(const WOLFSSHD_CONFIG* conf)
 
 char* wolfSSHD_ConfigGetHostKeyFile(const WOLFSSHD_CONFIG* conf)
 {
+    return wolfSSHD_ConfigGetHostKeyFileAt(conf, 0);
+}
+
+/* returns the idx'th HostKey file in config order, NULL past the last one */
+char* wolfSSHD_ConfigGetHostKeyFileAt(const WOLFSSHD_CONFIG* conf, word32 idx)
+{
     char* ret = NULL;
 
-    if (conf != NULL) {
-        ret = conf->hostKeyFile;
+    if (conf != NULL && idx < conf->hostKeyFileSz) {
+        ret = conf->hostKeyFile[idx];
     }
 
     return ret;
@@ -2526,16 +2544,55 @@ char* wolfSSHD_ConfigGetHostKeyStoreFlags(const WOLFSSHD_CONFIG* conf)
 }
 #endif /* WOLFSSHD_WIN_STORE_CONFIG */
 
+/* replaces every HostKey file with file; a NULL file clears them */
 int wolfSSHD_ConfigSetHostKeyFile(WOLFSSHD_CONFIG* conf, const char* file)
 {
     int ret = WS_SUCCESS;
+    word32 i;
+    char* newFile = NULL;
 
     if (conf == NULL) {
         ret = WS_BAD_ARGUMENT;
     }
 
+    /* copy first: file may point into the list being replaced */
     if (ret == WS_SUCCESS) {
-        ret = SetFileString(&conf->hostKeyFile, file, conf->heap);
+        ret = SetFileString(&newFile, file, conf->heap);
+    }
+
+    if (ret == WS_SUCCESS) {
+        for (i = 0; i < conf->hostKeyFileSz; i++) {
+            FreeString(&conf->hostKeyFile[i], conf->heap);
+        }
+        conf->hostKeyFile[0] = newFile;
+        conf->hostKeyFileSz = (newFile != NULL) ? 1 : 0;
+    }
+
+    return ret;
+}
+
+/* adds a HostKey file after the ones already set */
+int wolfSSHD_ConfigAddHostKeyFile(WOLFSSHD_CONFIG* conf, const char* file)
+{
+    int ret = WS_SUCCESS;
+
+    if (conf == NULL || file == NULL) {
+        ret = WS_BAD_ARGUMENT;
+    }
+
+    if (ret == WS_SUCCESS && conf->hostKeyFileSz >= WOLFSSHD_MAX_HOST_KEYS) {
+        wolfSSH_Log(WS_LOG_ERROR, "[SSHD] More than %d HostKey files",
+                WOLFSSHD_MAX_HOST_KEYS);
+        ret = WS_BAD_ARGUMENT;
+    }
+
+    if (ret == WS_SUCCESS) {
+        ret = SetFileString(&conf->hostKeyFile[conf->hostKeyFileSz], file,
+                conf->heap);
+    }
+
+    if (ret == WS_SUCCESS) {
+        conf->hostKeyFileSz++;
     }
 
     return ret;

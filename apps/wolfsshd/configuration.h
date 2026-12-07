@@ -21,6 +21,8 @@
 #ifndef WOLFSSHD_H
 #define WOLFSSHD_H
 
+#include <wolfssh/internal.h>
+
 typedef struct WOLFSSHD_CONFIG WOLFSSHD_CONFIG;
 
 /* Expose otherwise-static wolfsshd internals to the unit tests while keeping
@@ -69,6 +71,10 @@ typedef struct WOLFSSHD_CONFIG WOLFSSHD_CONFIG;
  * (ignores authorized_keys command="..." restrictions). */
 #define WOLFSSHD_PERMIT_ROOT_FORCED_CMD   3
 
+#ifndef WOLFSSHD_MAX_HOST_KEYS
+    #define WOLFSSHD_MAX_HOST_KEYS WOLFSSH_MAX_PVT_KEYS
+#endif
+
 WOLFSSHD_CONFIG* wolfSSHD_ConfigNew(void* heap);
 void wolfSSHD_ConfigFree(WOLFSSHD_CONFIG* conf);
 int wolfSSHD_ConfigLoad(WOLFSSHD_CONFIG* conf, const char* filename);
@@ -77,11 +83,13 @@ char* wolfSSHD_ConfigGetForcedCmd(const WOLFSSHD_CONFIG* conf);
 char* wolfSSHD_ConfigGetBanner(const WOLFSSHD_CONFIG* conf);
 char* wolfSSHD_ConfigGetChroot(const WOLFSSHD_CONFIG* conf);
 char* wolfSSHD_ConfigGetHostKeyFile(const WOLFSSHD_CONFIG* conf);
+char* wolfSSHD_ConfigGetHostKeyFileAt(const WOLFSSHD_CONFIG* conf, word32 idx);
 char* wolfSSHD_ConfigGetHostCertFile(const WOLFSSHD_CONFIG* conf);
 char* wolfSSHD_ConfigGetUserCAKeysFile(const WOLFSSHD_CONFIG* conf);
 char* wolfSSHD_ConfigGetAuthorizedUPNDomains(const WOLFSSHD_CONFIG* conf);
 const WOLFSSHD_CONFIG* wolfSSHD_ConfigGetNext(const WOLFSSHD_CONFIG* conf);
 int wolfSSHD_ConfigSetHostKeyFile(WOLFSSHD_CONFIG* conf, const char* file);
+int wolfSSHD_ConfigAddHostKeyFile(WOLFSSHD_CONFIG* conf, const char* file);
 int wolfSSHD_ConfigSetHostCertFile(WOLFSSHD_CONFIG* conf, const char* file);
 #ifdef WOLFSSHD_WIN_STORE_CONFIG
 char* wolfSSHD_ConfigGetHostKeyStore(const WOLFSSHD_CONFIG* conf);

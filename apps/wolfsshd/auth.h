@@ -136,6 +136,9 @@ int wolfSSHD_OpenSecureFile(const char* path, WUID_T ownerUid,
  * the host private key and the shadow file. */
 int wolfSSHD_OpenSecretFile(const char* path, WUID_T ownerUid,
     int rejectReadable, int relaxPerms, void* heap, WFILE** out);
+/* 1 when nothing exists at path, which wolfSSHD_OpenSecureFile() cannot tell
+ * apart from a file it refused. A dangling symlink exists. */
+int wolfSSHD_FileMissing(const char* path);
 
 /* classifies a loaded host private key buffer as OpenSSH or ASN1/DER.
  * *keyDer is a WMALLOC'd (heap, DYNTYPE_SSHD) buffer to WS_FORCEZERO +
