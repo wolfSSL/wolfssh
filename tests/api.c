@@ -10272,11 +10272,24 @@ static void test_wolfSSH_RealPath(void) { ; }
 static int RunEchoserverToFailure(const char** args, int argc)
 {
     func_args ser;
+    tcp_ready ready;
 
     WMEMSET(&ser, 0, sizeof(func_args));
+    InitTcpReady(&ready);
     ser.argv = (char**)args;
     ser.argc = argc;
+    ser.signal = &ready;
     echoserver_test(&ser);
+
+    /* a failed startup still releases a waiting harness, with port 0 */
+#if (defined(_POSIX_THREADS) && defined(NO_MAIN_DRIVER) && \
+        !defined(__MINGW32__) && !defined(SINGLE_THREADED)) || \
+    (defined(USE_WINDOWS_API) && defined(NO_MAIN_DRIVER) && \
+        !defined(SINGLE_THREADED))
+    AssertIntEQ(ready.ready, 1);
+    AssertIntEQ(ready.port, 0);
+#endif
+    FreeTcpReady(&ready);
 
     return ser.return_code;
 }

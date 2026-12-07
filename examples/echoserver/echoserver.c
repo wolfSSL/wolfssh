@@ -5152,6 +5152,10 @@ THREAD_RETURN WOLFSSH_THREAD echoserver_test(void* args)
 echoserverFail:
     if (serverArgs->return_code == EXIT_SUCCESS)
         serverArgs->return_code = EXIT_FAILURE;
+    /* a harness still waiting on startup gets port 0 instead of hanging */
+    if (serverArgs->signal != NULL && !serverArgs->signal->ready) {
+        SignalTcpReady(serverArgs->signal, 0);
+    }
     if (listenFd != WOLFSSH_SOCKET_INVALID) {
         WCLOSESOCKET(listenFd);
     }
