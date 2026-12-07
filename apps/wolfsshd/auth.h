@@ -125,6 +125,11 @@ WOLFSSHD_CONFIG* wolfSSHD_AuthGetUserConf(const WOLFSSHD_AUTH* auth,
 HANDLE wolfSSHD_GetAuthToken(const WOLFSSHD_AUTH* auth);
 void wolfSSHD_AuthCloseToken(WOLFSSHD_AUTH* auth);
 int wolfSSHD_GetHomeDirectory(WOLFSSHD_AUTH* auth, WOLFSSH* ssh, WCHAR* out, int outSz);
+/* The environment a logon gives the user, as a Unicode block for
+ * CreateProcessAsUserW. Load the profile first (wolfSSHD_GetHomeDirectory),
+ * or the user's registry variables are missing. The caller frees *out with
+ * WFREE(*out, NULL, DYNTYPE_SSHD). */
+int wolfSSHD_GetUserEnvironment(WOLFSSHD_AUTH* auth, WCHAR** out);
 #endif
 
 /* Secure open for trusted files, shared by the authorized_keys path (auth.c)
