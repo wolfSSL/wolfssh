@@ -288,6 +288,14 @@ extern "C" {
     #undef WOLFSSH_NO_MLKEM1024
     #define WOLFSSH_NO_MLKEM1024
 #endif
+/* The FIPS SSH KDF has no unpadded mode, which the ML-KEM hybrids need. */
+#if defined(WOLFSSL_WOLFSSH) && (LIBWOLFSSL_VERSION_HEX >= WOLFSSL_V5_0_0) \
+    && defined(HAVE_FIPS) && FIPS_VERSION_GE(5,2)
+    #undef WOLFSSH_NO_MLKEM768
+    #define WOLFSSH_NO_MLKEM768
+    #undef WOLFSSH_NO_MLKEM1024
+    #define WOLFSSH_NO_MLKEM1024
+#endif
 #if defined(WOLFSSH_NO_MLKEM768) || defined(NO_SHA256) \
     || defined(WOLFSSH_NO_ECDH_SHA2_NISTP256)
     #undef WOLFSSH_NO_NISTP256_MLKEM768_SHA256
