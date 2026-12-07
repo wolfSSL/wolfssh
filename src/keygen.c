@@ -173,7 +173,9 @@ int wolfSSH_MakeEcdsaKey(byte* out, word32 outSz, word32 size)
         if (ret == WS_SUCCESS) {
             int keySz;
 
+            PRIVATE_KEY_UNLOCK();
             keySz = wc_EccKeyToDer(&key, out, outSz);
+            PRIVATE_KEY_LOCK();
             if (keySz < 0) {
                 WLOG(WS_LOG_DEBUG, "ECDSA key to DER failed");
                 ret = WS_CRYPTO_FAILED;
@@ -338,7 +340,9 @@ int wolfSSH_MakeMlDsaKey(byte* out, word32 outSz, word32 level)
         if (ret == WS_SUCCESS) {
             int keySz;
 
+            PRIVATE_KEY_UNLOCK();
             keySz = wc_MlDsaKey_KeyToDer(key, out, outSz);
+            PRIVATE_KEY_LOCK();
             if (keySz < 0) {
                 WLOG(WS_LOG_DEBUG, "ML-DSA key to DER failed");
                 ret = WS_CRYPTO_FAILED;

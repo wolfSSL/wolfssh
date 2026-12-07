@@ -26218,7 +26218,13 @@ static int CompositeEccImportPriv(void* key, const byte* priv, word32 privSz,
 /* returns 0 on success, negative on failure (wc_ecc_export_private_only() code) */
 static int CompositeEccExportPrivOnly(void* key, byte* out, word32* outSz)
 {
-    return wc_ecc_export_private_only((ecc_key*)key, out, outSz);
+    int ret;
+
+    PRIVATE_KEY_UNLOCK();
+    ret = wc_ecc_export_private_only((ecc_key*)key, out, outSz);
+    PRIVATE_KEY_LOCK();
+
+    return ret;
 }
 
 /* returns 0 on success, negative on failure (wc_ecc_export_x963() code) */
@@ -26431,7 +26437,13 @@ static int CompositeEd25519ImportPriv(void* key, const byte* priv,
  * failure */
 static int CompositeEd25519ExportPrivOnly(void* key, byte* out, word32* outSz)
 {
-    return wc_ed25519_export_private_only((ed25519_key*)key, out, outSz);
+    int ret;
+
+    PRIVATE_KEY_UNLOCK();
+    ret = wc_ed25519_export_private_only((ed25519_key*)key, out, outSz);
+    PRIVATE_KEY_LOCK();
+
+    return ret;
 }
 
 /* returns 0 on success, negative wc_ed25519_export_public() code on
@@ -26541,7 +26553,13 @@ static int CompositeEd448ImportPriv(void* key, const byte* priv,
 /* returns 0 on success, negative wc_ed448_export_private_only() code on failure */
 static int CompositeEd448ExportPrivOnly(void* key, byte* out, word32* outSz)
 {
-    return wc_ed448_export_private_only((ed448_key*)key, out, outSz);
+    int ret;
+
+    PRIVATE_KEY_UNLOCK();
+    ret = wc_ed448_export_private_only((ed448_key*)key, out, outSz);
+    PRIVATE_KEY_LOCK();
+
+    return ret;
 }
 
 /* returns 0 on success, negative wc_ed448_export_public() code on failure */

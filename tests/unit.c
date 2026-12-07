@@ -19365,7 +19365,9 @@ static int test_IdentifyAsn1Key_EccPrivOnlyDer(int curveSz,
         wc_ecc_free(&eccKey);
         return -671;
     }
+    PRIVATE_KEY_UNLOCK();
     eccDerSz = wc_EccPrivateKeyToDer(&eccKey, eccDer, (word32)eccDerSz);
+    PRIVATE_KEY_LOCK();
     wc_ecc_free(&eccKey);
     if (eccDerSz <= 0) {
         WFREE(eccDer, NULL, 0);
@@ -19440,7 +19442,9 @@ static int test_IdentifyAsn1Key_EccPrivOnlyDerFailure(int curveSz,
         wc_ecc_free(&eccKey);
         return -6936;
     }
+    PRIVATE_KEY_UNLOCK();
     eccDerSz = wc_EccPrivateKeyToDer(&eccKey, eccDer, (word32)eccDerSz);
+    PRIVATE_KEY_LOCK();
     wc_ecc_free(&eccKey);
     if (eccDerSz <= 0) {
         WFREE(eccDer, NULL, 0);
@@ -19830,7 +19834,9 @@ static int test_IdentifyAsn1Key_MlDsaPrivOnlyDer(byte level,
         wc_MlDsaKey_Free(&mlKey);
         return -696;
     }
+    PRIVATE_KEY_UNLOCK();
     mlDerSz = wc_MlDsaKey_PrivateKeyToDer(&mlKey, mlDer, derBufSz);
+    PRIVATE_KEY_LOCK();
 #ifdef WOLFSSH_HAVE_MLDSA_DERIVE_PUB
     /* Keep the generated public key so the derived one can be compared
      * against it; deriving the wrong key would still set pubKeySet. */
@@ -29918,11 +29924,13 @@ static int mldsa44_der_and_pub(byte** derOut, word32* derSzOut,
         wc_MlDsaKey_Free(&key);
         return ret;
     }
+    PRIVATE_KEY_UNLOCK();
 #ifdef WOLFSSH_HAVE_MLDSA_DERIVE_PUB
     derSz = wc_MlDsaKey_PrivateKeyToDer(&key, der, derBufSz);
 #else
     derSz = wc_MlDsaKey_KeyToDer(&key, der, derBufSz);
 #endif
+    PRIVATE_KEY_LOCK();
     wc_MlDsaKey_Free(&key);
     if (derSz <= 0) {
         WMEMSET(der, 0, derBufSz);
@@ -30193,12 +30201,14 @@ static int test_MlDsaDisabledLevelRefused(void)
     }
 
     for (privOnly = 0; result == 0 && privOnly <= 1; privOnly++) {
+        PRIVATE_KEY_UNLOCK();
         if (privOnly)
             derSz = wc_MlDsaKey_PrivateKeyToDer(&key, der,
                     WC_MLDSA_87_BOTH_KEY_DER_SIZE);
         else
             derSz = wc_MlDsaKey_KeyToDer(&key, der,
                     WC_MLDSA_87_BOTH_KEY_DER_SIZE);
+        PRIVATE_KEY_LOCK();
         if (derSz <= 0)
             result = -733;
 
