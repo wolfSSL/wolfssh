@@ -1385,7 +1385,9 @@ static void test_pubkey_auth_ecc_bad_sig(void)
     AssertIntGT(badKeyDerSz, 0);
     badKeyDer = (byte*)WMALLOC((word32)badKeyDerSz, NULL, 0);
     AssertNotNull(badKeyDer);
+    PRIVATE_KEY_UNLOCK();
     badKeyDerSz = wc_EccKeyToDer(&badKey, badKeyDer, (word32)badKeyDerSz);
+    PRIVATE_KEY_LOCK();
     wc_ecc_free(&badKey);
     AssertIntGT(badKeyDerSz, 0);
 
@@ -1484,8 +1486,10 @@ static byte* mldsa_privonly_hostkey_der(int* derSz)
 
     mlDer = (byte*)WMALLOC(WC_MLDSA_44_PRV_KEY_DER_SIZE, NULL, 0);
     AssertNotNull(mlDer);
+    PRIVATE_KEY_UNLOCK();
     mlDerSz = wc_MlDsaKey_PrivateKeyToDer(&mlKey, mlDer,
             WC_MLDSA_44_PRV_KEY_DER_SIZE);
+    PRIVATE_KEY_LOCK();
     wc_MlDsaKey_Free(&mlKey);
     AssertIntGT(mlDerSz, 0);
 
@@ -1658,8 +1662,10 @@ static void test_pubkey_auth_mldsa_privonly_hostcert(void)
 
     hostKeyDer = (byte*)WMALLOC(WC_MLDSA_44_PRV_KEY_DER_SIZE, NULL, 0);
     AssertNotNull(hostKeyDer);
+    PRIVATE_KEY_UNLOCK();
     hostKeyDerSz = wc_MlDsaKey_PrivateKeyToDer(&hostKey, hostKeyDer,
             WC_MLDSA_44_PRV_KEY_DER_SIZE);
+    PRIVATE_KEY_LOCK();
     wc_MlDsaKey_Free(&hostKey);
     AssertIntGT(hostKeyDerSz, 0);
 
@@ -1719,8 +1725,10 @@ static void test_pubkey_auth_mldsa_privonly_userkey(void)
     AssertIntGT(pubDerSz, 0);
     privDer = (byte*)WMALLOC(WC_MLDSA_44_PRV_KEY_DER_SIZE, NULL, 0);
     AssertNotNull(privDer);
+    PRIVATE_KEY_UNLOCK();
     privDerSz = wc_MlDsaKey_PrivateKeyToDer(&mlKey, privDer,
             WC_MLDSA_44_PRV_KEY_DER_SIZE);
+    PRIVATE_KEY_LOCK();
     wc_MlDsaKey_Free(&mlKey);
     AssertIntGT(privDerSz, 0);
 
@@ -1866,8 +1874,10 @@ static void test_pubkey_auth_ecdsa_privonly_hostkey(void)
     AssertIntGT(hostKeyDerSz, 0);
     hostKeyDer = (byte*)WMALLOC((word32)hostKeyDerSz, NULL, 0);
     AssertNotNull(hostKeyDer);
+    PRIVATE_KEY_UNLOCK();
     hostKeyDerSz = wc_EccPrivateKeyToDer(&hostKey, hostKeyDer,
             (word32)hostKeyDerSz);
+    PRIVATE_KEY_LOCK();
     wc_ecc_free(&hostKey);
     AssertIntGT(hostKeyDerSz, 0);
 
