@@ -245,14 +245,17 @@ Flags:
     Set when ECC or SHA2-512 are disabled. Set to disable use of ECDSA server
     authentication with prime NISTP521.
   WOLFSSH_NO_NISTP256_MLKEM768_SHA256
-    Set when ML-KEM, ECC, or SHA2-256 are disabled in wolfssl. Set to disable
-    use of ECDHE with prime NISTP256 hybridized with post-quantum ML-KEM 768.
+    Set when ML-KEM, ECC, or SHA2-256 are disabled in wolfssl, or wolfssl is a
+    FIPS build. Set to disable use of ECDHE with prime NISTP256 hybridized
+    with post-quantum ML-KEM 768.
   WOLFSSH_NO_NISTP384_MLKEM1024_SHA384
-    Set when ML-KEM, ECC, or SHA2-384 are disabled in wolfssl. Set to disable
-    use of ECDHE with prime NISTP384 hybridized with post-quantum ML-KEM 1024.
+    Set when ML-KEM, ECC, or SHA2-384 are disabled in wolfssl, or wolfssl is a
+    FIPS build. Set to disable use of ECDHE with prime NISTP384 hybridized
+    with post-quantum ML-KEM 1024.
   WOLFSSH_NO_CURVE25519_MLKEM768_SHA256
-    Set when ML-KEM, Curve25519, or SHA2-256 are disabled in wolfssl. Set to
-    disable use of Curve25519 hybridized with post-quantum ML-KEM 768.
+    Set when ML-KEM, Curve25519, or SHA2-256 are disabled in wolfssl, or wolfssl
+    is a FIPS build. Set to disable use of Curve25519 hybridized with
+    post-quantum ML-KEM 768.
   WOLFSSH_NO_AES_CBC_SOFT_DISABLE
     AES-CBC is normally soft-disabled. The default configuration will not
     advertise the availability of AES-CBC algorithms during KEX. AES-CBC
