@@ -9118,14 +9118,19 @@ int main(int argc, char** argv)
 {
     int i;
     int ret = WS_SUCCESS;
+    int initRet;
 
     (void)argc;
     (void)argv;
 
     wolfSSH_SetLoggingCb(TestLoggingCb);
 
-    CleanupWildcardTest();
-    ret = SetupWildcardTest();
+    initRet = wolfSSH_Init();
+    ret = initRet;
+    if (ret == WS_SUCCESS) {
+        CleanupWildcardTest();
+        ret = SetupWildcardTest();
+    }
 
     if (ret == 0) {
         for (i = 0; i < TEST_CASE_CNT; ++i) {
@@ -9137,6 +9142,10 @@ int main(int argc, char** argv)
     }
 
     CleanupWildcardTest();
+    if (initRet == WS_SUCCESS && wolfSSH_Cleanup() != WS_SUCCESS &&
+            ret == WS_SUCCESS) {
+        ret = WS_FATAL_ERROR;
+    }
 
     return ret;
 }
