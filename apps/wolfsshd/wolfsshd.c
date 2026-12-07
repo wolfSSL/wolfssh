@@ -1013,6 +1013,173 @@ static int AnyNodeHasCertTrustAnchor(const WOLFSSHD_CONFIG* conf)
 }
 #endif /* WOLFSSH_CERTS && (_WIN32 || WOLFSSL_FPKI) */
 
+/* LoadHostKeyFile() could not use this key and logged why; try the next one. */
+#define WOLFSSHD_HOSTKEY_SKIPPED 1
+
+/* Load one decoded host key into ctx unless an earlier HostKey already
+ * supplied that key type: the first one wins, as in OpenSSH. */
+static int UseHostKey(WOLFSSH_CTX* ctx, const char* hostKey, const byte* key,
+        word32 keySz, int keyFormat, void* heap)
+{
+    int ret = WS_SUCCESS;
+    WOLFSSH_CTX* probe;
+    word32 i;
+
+    /* Load into a scratch CTX first to learn the key type without touching
+     * ctx, where a second key of a type would replace the first. */
+    probe = wolfSSH_CTX_new(WOLFSSH_ENDPOINT_SERVER, heap);
+    if (probe == NULL) {
+        wolfSSH_Log(WS_LOG_ERROR, "[SSHD] Couldn't allocate SSH CTX data.");
+        ret = WS_MEMORY_E;
+    }
+
+    if (ret == WS_SUCCESS) {
+        ret = wolfSSH_CTX_UsePrivateKey_buffer(probe, key, keySz, keyFormat);
+        if (ret == WS_MEMORY_E) {
+            wolfSSH_Log(WS_LOG_ERROR,
+                "[SSHD] Out of memory reading host private key %s.", hostKey);
+        }
+        else if (ret >= 0 && probe->privateKeyCount > 0) {
+            ret = WS_SUCCESS;
+        }
+        else {
+            ret = WOLFSSHD_HOSTKEY_SKIPPED;
+        }
+    }
+    if (ret == WOLFSSHD_HOSTKEY_SKIPPED) {
+        if (keyFormat == WOLFSSH_FORMAT_OPENSSH) {
+            /* Only composite ML-DSA keys support this format. */
+            wolfSSH_Log(WS_LOG_ERROR,
+                "[SSHD] Failed to use host private key %s: "
+                "OpenSSH format is only supported for "
+                "composite ML-DSA keys; convert with "
+                "\"ssh-keygen -p -m PEM\".", hostKey);
+        }
+        else {
+            wolfSSH_Log(WS_LOG_ERROR,
+                "[SSHD] Failed to use host private key %s.", hostKey);
+        }
+    }
+
+    for (i = 0; ret == WS_SUCCESS && i < ctx->privateKeyCount; i++) {
+        if (ctx->privateKey[i].publicKeyFmt ==
+                probe->privateKey[0].publicKeyFmt) {
+            wolfSSH_Log(WS_LOG_WARN, "[SSHD] An earlier HostKey has the "
+                "same key type, skipping %s", hostKey);
+            ret = WOLFSSHD_HOSTKEY_SKIPPED;
+        }
+    }
+
+    if (ret == WS_SUCCESS) {
+        ret = wolfSSH_CTX_UsePrivateKey_buffer(ctx, key, keySz, keyFormat);
+        if (ret < 0) {
+            wolfSSH_Log(WS_LOG_ERROR,
+                "[SSHD] Failed to use host private key %s.", hostKey);
+        }
+        else {
+            ret = WS_SUCCESS;
+        }
+    }
+
+    if (probe != NULL) {
+        wolfSSH_CTX_free(probe);
+    }
+
+    return ret;
+}
+
+/* Load one host private key file into ctx. Returns WS_SUCCESS,
+ * WOLFSSHD_HOSTKEY_SKIPPED, or a negative error; all already logged. */
+static int LoadHostKeyFile(WOLFSSH_CTX* ctx, const char* hostKey, void* heap)
+{
+    int ret = WS_SUCCESS;
+    byte* data = NULL;
+    word32 dataSz = 0;
+    byte* keyDer = NULL;
+    byte* privBuf = NULL;
+    word32 privBufSz = 0;
+
+    /* The host private key is a secret trust anchor: refuse a
+     * symlink, an unsafe owner or path, or a group/world
+     * readable/writable file. WOLFSSHD_HOSTKEY_RELAX_PERMS keeps
+     * only the symlink and regular-file checks. */
+    if (wolfSSHD_FileMissing(hostKey)) {
+        wolfSSH_Log(WS_LOG_ERROR, "[SSHD] Host key file not found, skipping %s",
+            hostKey);
+        ret = WOLFSSHD_HOSTKEY_SKIPPED;
+    }
+    else {
+        data = getBufferFromFile(hostKey, &dataSz, heap,
+            WOLFSSHD_LOAD_SECRET);
+        if (data == NULL) {
+            /* NULL means the secure gate rejected the file (bad owner,
+             * symlink, group/world writable/readable; reason already
+             * logged) or the read failed, so report a file error rather
+             * than a memory error. */
+            wolfSSH_Log(WS_LOG_ERROR,
+                "[SSHD] Error reading host key file %s.", hostKey);
+            ret = WS_BAD_FILE_E;
+        }
+    }
+
+    if (ret == WS_SUCCESS) {
+        /* Host keys may be OpenSSH, PEM, or DER; detect the format
+         * and decode PEM/DER via wc_KeyPemToDer(), which handles
+         * PKCS#8 keys with no traditional DER form (e.g. ML-DSA). */
+        if (dataSz == 0) {
+            /* An empty (0-byte) file passes the NULL check above but
+             * carries no key material. Handle it explicitly as a file
+             * error instead of falling into the PEM path, where
+             * WMALLOC(0) is implementation-defined (may return NULL and
+             * be misreported as WS_MEMORY_E). */
+            wolfSSH_Log(WS_LOG_ERROR, "[SSHD] Host key file %s is empty.",
+                hostKey);
+            ret = WOLFSSHD_HOSTKEY_SKIPPED;
+        }
+        else {
+            int keyFormat = wolfSSHD_DetectPrivKeyFormat(data, dataSz,
+                    heap, &keyDer, &privBuf, &privBufSz);
+
+            if (keyFormat == WS_MEMORY_E) {
+                wolfSSH_Log(WS_LOG_ERROR,
+                    "[SSHD] Out of memory reading host private key %s.",
+                    hostKey);
+                ret = WS_MEMORY_E;
+            }
+            else if (keyFormat < 0) {
+                wolfSSH_Log(WS_LOG_ERROR,
+                    "[SSHD] Host private key file %s is invalid.", hostKey);
+                ret = WOLFSSHD_HOSTKEY_SKIPPED;
+            }
+            else if (keyFormat == WOLFSSH_FORMAT_OPENSSH) {
+                wolfSSH_Log(WS_LOG_DEBUG, "[SSHD] Loading host private "
+                            "key as OpenSSH format.");
+            }
+            else {
+                wolfSSH_Log(WS_LOG_DEBUG, "[SSHD] Loading host private "
+                            "key as DER format.");
+            }
+
+            if (ret == WS_SUCCESS) {
+                ret = UseHostKey(ctx, hostKey, privBuf, privBufSz, keyFormat,
+                        heap);
+            }
+        }
+
+        if (keyDer != NULL) {
+            WS_FORCEZERO(keyDer, dataSz);
+            WFREE(keyDer, heap, DYNTYPE_SSHD);
+        }
+        /* data is the key material itself for raw DER/OpenSSH
+         * input (privBuf aliases it directly, no copy). */
+        WS_FORCEZERO(data, dataSz);
+        freeBufferFromFile(data, heap);
+    }
+
+    return ret;
+}
+
+
 /* Initializes and sets up the WOLFSSH_CTX struct based on the configure options
  * return WS_SUCCESS on success
  */
@@ -1020,9 +1187,6 @@ static int SetupCTX(WOLFSSHD_CONFIG* conf, WOLFSSH_CTX** ctx,
         byte** banner)
 {
     int ret = WS_SUCCESS;
-    byte* keyDer = NULL;
-    byte* privBuf = NULL;
-    word32 privBufSz = 0;
     void* heap = NULL;
 
     if (ctx == NULL) {
@@ -1201,102 +1365,36 @@ static int SetupCTX(WOLFSSHD_CONFIG* conf, WOLFSSH_CTX** ctx,
 #endif /* WOLFSSH_CERTS && WOLFSSH_WINDOWS_CERT_STORE */
         {
             char* hostKey;
+            word32 i;
+            word32 loaded = 0;
 
             hostKey = wolfSSHD_ConfigGetHostKeyFile(conf);
             if (hostKey == NULL) {
                 wolfSSH_Log(WS_LOG_ERROR, "[SSHD] No host private key set");
                 ret = WS_BAD_ARGUMENT;
             }
+        #if WOLFSSHD_HOSTKEY_RELAX_PERMS
             else {
-                byte* data;
-                word32 dataSz = 0;
-
-                /* The host private key is a secret trust anchor: refuse a
-                 * symlink, an unsafe owner or path, or a group/world
-                 * readable/writable file. WOLFSSHD_HOSTKEY_RELAX_PERMS keeps
-                 * only the symlink and regular-file checks. */
-            #if WOLFSSHD_HOSTKEY_RELAX_PERMS
                 wolfSSH_Log(WS_LOG_INFO, "[SSHD] Built with "
                     "WOLFSSH_NO_HOSTKEY_PERMS, host key ownership and "
                     "permissions are left to the platform");
-            #endif
-                data = getBufferFromFile(hostKey, &dataSz, heap,
-                    WOLFSSHD_LOAD_SECRET);
-                if (data == NULL) {
-                    /* NULL means the secure gate rejected the file (bad owner,
-                     * symlink, group/world writable/readable; reason already
-                     * logged) or the read failed, so report a file error rather
-                     * than a memory error. */
-                    wolfSSH_Log(WS_LOG_ERROR,
-                        "[SSHD] Error reading host key file.");
-                    ret = WS_BAD_FILE_E;
-
-                }
-
+            }
+        #endif
+            /* As in OpenSSH, a missing or unusable key is skipped, but a file
+             * the permission check refuses still stops startup. */
+            for (i = 0; ret == WS_SUCCESS && hostKey != NULL; i++) {
+                ret = LoadHostKeyFile(*ctx, hostKey, heap);
                 if (ret == WS_SUCCESS) {
-                    /* Host keys may be OpenSSH, PEM, or DER; detect the format
-                     * and decode PEM/DER via wc_KeyPemToDer(), which handles
-                     * PKCS#8 keys with no traditional DER form (e.g. ML-DSA). */
-                    if (dataSz == 0) {
-                        /* An empty (0-byte) file passes the NULL check above but
-                         * carries no key material. Handle it explicitly as a file
-                         * error instead of falling into the PEM path, where
-                         * WMALLOC(0) is implementation-defined (may return NULL and
-                         * be misreported as WS_MEMORY_E). */
-                        wolfSSH_Log(WS_LOG_ERROR, "[SSHD] Host key file is empty.");
-                        ret = WS_BAD_FILE_E;
-                    }
-                    else {
-                        int keyFormat = wolfSSHD_DetectPrivKeyFormat(data, dataSz,
-                                heap, &keyDer, &privBuf, &privBufSz);
-
-                        if (keyFormat == WS_MEMORY_E) {
-                            wolfSSH_Log(WS_LOG_ERROR,
-                                "[SSHD] Out of memory reading host private key.");
-                            ret = WS_MEMORY_E;
-                        }
-                        else if (keyFormat < 0) {
-                            wolfSSH_Log(WS_LOG_ERROR,
-                                "[SSHD] Host private key file is invalid.");
-                            ret = WS_BAD_FILE_E;
-                        }
-                        else if (keyFormat == WOLFSSH_FORMAT_OPENSSH) {
-                            wolfSSH_Log(WS_LOG_DEBUG, "[SSHD] Loading host private "
-                                        "key as OpenSSH format.");
-                        }
-                        else {
-                            wolfSSH_Log(WS_LOG_DEBUG, "[SSHD] Loading host private "
-                                        "key as DER format.");
-                        }
-
-                        if (ret == WS_SUCCESS &&
-                                wolfSSH_CTX_UsePrivateKey_buffer(*ctx, privBuf,
-                                        privBufSz, keyFormat) < 0) {
-                            if (keyFormat == WOLFSSH_FORMAT_OPENSSH) {
-                                /* Only composite ML-DSA keys support this format. */
-                                wolfSSH_Log(WS_LOG_ERROR,
-                                    "[SSHD] Failed to use host private key: "
-                                    "OpenSSH format is only supported for "
-                                    "composite ML-DSA keys; convert with "
-                                    "\"ssh-keygen -p -m PEM\".");
-                            }
-                            else {
-                                wolfSSH_Log(WS_LOG_ERROR,
-                                    "[SSHD] Failed to use host private key.");
-                            }
-                            ret = WS_BAD_ARGUMENT;
-                        }
-                    }
-
-                    if (keyDer != NULL) {
-                        WS_FORCEZERO(keyDer, dataSz);
-                        WFREE(keyDer, heap, DYNTYPE_SSHD);
-                    }
-                    /* data is the key material itself for raw DER/OpenSSH
-                     * input (privBuf aliases it directly, no copy). */
-                    WS_FORCEZERO(data, dataSz);
-                    freeBufferFromFile(data, heap);
+                    loaded++;
                 }
+                else if (ret == WOLFSSHD_HOSTKEY_SKIPPED) {
+                    ret = WS_SUCCESS;
+                }
+                hostKey = wolfSSHD_ConfigGetHostKeyFileAt(conf, i + 1);
+            }
+            if (ret == WS_SUCCESS && loaded == 0) {
+                wolfSSH_Log(WS_LOG_ERROR, "[SSHD] No usable host key loaded.");
+                ret = WS_BAD_FILE_E;
             }
         }
     }
@@ -4911,7 +5009,7 @@ static int StartSSHD(int argc, char** argv)
         else
     #endif
         {
-            wolfSSHD_ConfigSetHostKeyFile(conf, hostKeyFile);
+            ret = wolfSSHD_ConfigSetHostKeyFile(conf, hostKeyFile);
         }
     }
 
