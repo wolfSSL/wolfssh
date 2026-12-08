@@ -4012,6 +4012,66 @@ static int RejectRootTransfer(WPASSWD* pPasswd, WOLFSSHD_CONFIG* usrConf,
 }
 #endif /* WOLFSSH_SFTP || WOLFSSH_SCP */
 
+#ifndef WOLFSSHD_HANGUP_WAITS
+    /* 50 ms each */
+    #define WOLFSSHD_HANGUP_WAITS 10
+#endif
+
+/* OpenSSH reports a server that closes ahead of it, so the client gets a
+ * moment to hang up first. A peer that has answered the close and then goes
+ * quiet is keeping the connection. Returns 1 once the peer is gone, else 0. */
+static int PeerHungUp(SOCKET_T fd, int answered)
+{
+    WFD_SET_TYPE recvfds;
+    struct timeval timeout;
+    char buf[256];
+    int waits;
+    int sel;
+    int rcv;
+#ifdef USE_WINDOWS_API
+    int err;
+#endif
+    int quiet = 0;
+    int gone = 0;
+
+    for (waits = 0; !gone && !quiet && waits < WOLFSSHD_HANGUP_WAITS;
+            waits++) {
+        WFD_ZERO(&recvfds);
+        WFD_SET(fd, &recvfds);
+        timeout.tv_sec = 0;
+        timeout.tv_usec = 50000;
+        sel = wSelect((int)fd + 1, &recvfds, NULL, NULL, &timeout);
+        if (sel > 0) {
+            rcv = (int)recv(fd, buf, (int)sizeof(buf), 0);
+            if (rcv > 0) {
+                answered = 1;
+            }
+            else if (rcv == 0) {
+                gone = 1;
+            }
+            else {
+            #ifdef USE_WINDOWS_API
+                err = WSAGetLastError();
+                if (err != WSAEWOULDBLOCK && err != WSAEINTR) {
+                    gone = 1;
+                }
+            #else
+                if (errno != EAGAIN && errno != EWOULDBLOCK &&
+                        errno != EINTR) {
+                    gone = 1;
+                }
+            #endif
+            }
+        }
+        else if (sel == 0) {
+            quiet = answered;
+        }
+    }
+
+    return gone;
+}
+
+
 /* handle wolfSSH accept and directing to correct subsystem */
 #ifdef _WIN32
 static DWORD HandleConnection(void* arg)
@@ -4022,6 +4082,9 @@ static void* HandleConnection(void* arg)
     int ret = WS_SUCCESS;
     int error;
     int graceExpired = 0;
+    int hungUp = 0;
+    int sessionRan = 0;
+    int closeSeen = 0;
 #ifdef _WIN32
     byte threaded = 0;
 #endif
@@ -4178,6 +4241,7 @@ static void* HandleConnection(void* arg)
     #endif
 
         if (ret != WS_FATAL_ERROR) {
+            sessionRan = 1;
             switch (wolfSSH_GetSessionType(ssh)) {
                 case WOLFSSH_SESSION_SHELL:
                 #ifdef WOLFSSH_SHELL
@@ -4309,6 +4373,7 @@ static void* HandleConnection(void* arg)
                         "[SSHD] Unknown or build not supporting session type "
                         "found");
                     ret = WS_NOT_COMPILED;
+                    sessionRan = 0;
             }
         }
 
@@ -4322,6 +4387,7 @@ static void* HandleConnection(void* arg)
     if (error != WS_SOCKET_ERROR_E && error != WS_FATAL_ERROR) {
         wolfSSH_Log(WS_LOG_INFO, "[SSHD] Attempting to close down connection");
         ret = wolfSSH_shutdown(ssh);
+        closeSeen = (ret == WS_CHANNEL_CLOSED);
         error = wolfSSH_get_error(ssh);
 
         /* peer hung up, stop shutdown */
@@ -4335,11 +4401,19 @@ static void* HandleConnection(void* arg)
          * says the daemon is done: OpenSSH's client exits 255 on a
          * disconnect that lands before it is finished. A peer that let the
          * grace time run out is not waited on a second time. */
-        if (error != WS_SOCKET_ERROR_E && !graceExpired &&
-                HalfCloseAndDrain(ssh, conn->fd) == WS_WANT_READ) {
-            wolfSSH_Log(WS_LOG_INFO,
-                "[SSHD] Gave up waiting for the peer to hang up, "
-                "closing the socket");
+        if (error != WS_SOCKET_ERROR_E && !graceExpired) {
+            /* Only a finished session has a client about to hang up. The
+             * wait reads the socket itself, so not with a send or a rekey
+             * still to finish. */
+            if (sessionRan && !wolfSSH_OutputPending(ssh) &&
+                    !wolfSSH_RekeyPending(ssh)) {
+                hungUp = PeerHungUp(conn->fd, closeSeen);
+            }
+            if (!hungUp && HalfCloseAndDrain(ssh, conn->fd) == WS_WANT_READ) {
+                wolfSSH_Log(WS_LOG_INFO,
+                    "[SSHD] Gave up waiting for the peer to hang up, "
+                    "closing the socket");
+            }
         }
     }
     wolfSSH_free(ssh);
