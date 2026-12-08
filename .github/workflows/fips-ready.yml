@@ -1,0 +1,96 @@
+name: FIPS Ready Test
+# Builds wolfSSH against public wolfSSL FIPS Ready bundles, so the module's
+# private key lock and the FIPS-only code paths get tested.
+
+on:
+  push:
+    branches: [ 'master', 'main', 'release/**' ]
+  pull_request:
+    branches: [ '**' ]
+  workflow_dispatch:
+
+concurrency:
+  group: ${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: true
+
+permissions:
+  contents: read
+
+jobs:
+  fips_ready:
+    name: FIPS Ready ${{ matrix.bundle }}
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    strategy:
+      fail-fast: false
+      matrix:
+        # 5.8.4 is an older FIPS v7 bundle; latest follows new releases.
+        bundle: [ '5.8.4', 'latest' ]
+    steps:
+      - name: Checkout wolfSSH
+        uses: actions/checkout@v6
+        with:
+          path: wolfssh
+          persist-credentials: false
+
+      - name: Checkout the FIPS Ready fetch script
+        uses: actions/checkout@v6
+        with:
+          repository: wolfSSL/wolfProvider
+          # Pinned so only a reviewed fetch script runs here; bump to update it.
+          ref: ba69be5b7b7ff2cb60f63cfa291be9cef4dbfc4b
+          path: wolfprovider
+          persist-credentials: false
+          sparse-checkout: scripts/fetch-fips-ready.sh
+          sparse-checkout-cone-mode: false
+
+      - name: Fetch the FIPS Ready bundle
+        env:
+          BUNDLE: ${{ matrix.bundle }}
+        run: |
+          VER="$BUNDLE"
+          if [ "$VER" = "latest" ]; then
+            VER=$(./wolfprovider/scripts/fetch-fips-ready.sh --latest)
+          fi
+          ./wolfprovider/scripts/fetch-fips-ready.sh "$VER" --dest "$GITHUB_WORKSPACE"
+          echo "FIPS_READY_DIR=$GITHUB_WORKSPACE/wolfssl-$VER-gplv3-fips-ready" >> "$GITHUB_ENV"
+
+      - name: Build wolfSSL FIPS Ready
+        run: |
+          cd "$FIPS_READY_DIR"
+          ./configure --enable-fips=ready --enable-ssh --enable-keygen --enable-dh \
+            --enable-mldsa --enable-mlkem
+          make -j$(nproc)
+          ./fips-hash.sh
+          make -j$(nproc)
+          ./wolfcrypt/test/testwolfcrypt
+          sudo make install
+          sudo ldconfig
+
+      - name: Build and test wolfSSH
+        working-directory: ./wolfssh
+        run: |
+          ./autogen.sh
+          ./configure --enable-sshd --enable-sftp --enable-scp --enable-keygen \
+            --enable-keyboard-interactive
+          make -j$(nproc)
+          OPTS=$(./apps/wolfssh-options)
+          echo "$OPTS"
+          # wolfSSL has ML-KEM, so only wolfSSH's FIPS gate turns the hybrids off.
+          grep -qx FIPS <<< "$OPTS"
+          grep -qx WOLFSSL_MLKEM <<< "$OPTS"
+          if grep -qx -e MLKEM768 -e MLKEM1024 <<< "$OPTS"; then
+            echo "ML-KEM key exchange is enabled in a FIPS build"
+            exit 1
+          fi
+          make check
+
+      - name: Print test logs on failure
+        if: failure()
+        working-directory: ./wolfssh
+        run: |
+          echo "=== test-suite.log ==="
+          cat test-suite.log || true
+          for f in tests/*.log apps/wolfsshd/test/*.log; do
+              echo "=== $f ==="; cat "$f" || true
+          done

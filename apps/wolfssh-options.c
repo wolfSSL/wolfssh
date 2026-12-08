@@ -168,6 +168,27 @@ int main(void)
 #ifndef WOLFSSH_NO_MLDSA87_ED448
     printf("MLDSA87_ED448\n");
 #endif
+#ifndef WOLFSSH_NO_MLKEM768
+    printf("MLKEM768\n");
+#endif
+#ifndef WOLFSSH_NO_MLKEM1024
+    printf("MLKEM1024\n");
+#endif
+
+    /* wolfSSL build facts, same version ladder as wolfSSL's settings.h. */
+#ifdef HAVE_FIPS
+    printf("FIPS\n");
+    #if !defined(HAVE_FIPS_VERSION)
+    printf("FIPS_V1.0\n");
+    #elif !defined(HAVE_FIPS_VERSION_MINOR)
+    printf("FIPS_V%d.0\n", HAVE_FIPS_VERSION);
+    #else
+    printf("FIPS_V%d.%d\n", HAVE_FIPS_VERSION, HAVE_FIPS_VERSION_MINOR);
+    #endif
+#endif
+#ifdef WOLFSSL_HAVE_MLKEM
+    printf("WOLFSSL_MLKEM\n");
+#endif
 
     /* Applications. */
 #ifdef WOLFSSH_SSHCLIENT
