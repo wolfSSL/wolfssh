@@ -3982,6 +3982,37 @@ static void* RekeyCountRealloc(void* p, size_t size)
     return realloc(p, size);
 }
 
+/* Runs both sides until the rekey and its traffic finish, returning the
+ * number of big allocations made meanwhile. */
+static int RunCountedRekey(KexReplyHarness* harness)
+{
+    wolfSSL_Malloc_cb prevMf;
+    wolfSSL_Free_cb prevFf;
+    wolfSSL_Realloc_cb prevRf;
+    word32 step;
+
+    rekeyBigAllocs = 0;
+    AssertIntEQ(wolfSSL_GetAllocators(&prevMf, &prevFf, &prevRf), 0);
+    AssertIntEQ(wolfSSL_SetAllocators(RekeyCountMalloc, RekeyCountFree,
+            RekeyCountRealloc), 0);
+    for (step = 0; step < REGRESS_MAX_HANDSHAKE_STEPS; step++) {
+        (void)wolfSSH_worker((step & 1) ? harness->client : harness->server,
+                NULL);
+        if (harness->clientIo.inbound.len == 0 &&
+                harness->serverIo.inbound.len == 0 &&
+                harness->client->isKeying == 0 &&
+                harness->server->isKeying == 0) {
+            break;
+        }
+    }
+    AssertIntEQ(wolfSSL_SetAllocators(prevMf, prevFf, prevRf), 0);
+
+    AssertIntEQ(harness->client->isKeying, 0);
+    AssertIntEQ(harness->server->isKeying, 0);
+
+    return rekeyBigAllocs;
+}
+
 /* Releasing many held packets reserves the output queue once instead of
  * regrowing it, and copying it, for each packet. */
 static void TestRekeyReleaseReservesOnce(void)
@@ -3989,11 +4020,10 @@ static void TestRekeyReleaseReservesOnce(void)
     static const byte req[] = "keepalive@openssh.com";
     KexReplyHarness harness;
     KexReplyRunResult result;
-    wolfSSL_Malloc_cb prevMf;
-    wolfSSL_Free_cb prevFf;
-    wolfSSL_Realloc_cb prevRf;
     WOLFSSH* ssh;
-    word32 step, held = 0;
+    word32 held = 0;
+    int kexAllocs;
+    int bigAllocs;
 
     InitKexReplyHarness(&harness, REGRESS_DEFAULT_KEY_ALGO,
             REGRESS_DEFAULT_KEY_PATH, 0, NULL);
@@ -4006,6 +4036,11 @@ static void TestRekeyReleaseReservesOnce(void)
     AssertIntEQ(wolfSSH_SetHighwater(harness.server, 0), WS_SUCCESS);
 
     ssh = harness.server;
+    /* The key exchange's own big allocations depend on wolfCrypt's math, so
+     * a rekey with nothing held sets the baseline. */
+    AssertIntEQ(wolfSSH_TriggerKeyExchange(ssh), WS_SUCCESS);
+    kexAllocs = RunCountedRekey(&harness);
+
     AssertIntEQ(wolfSSH_TriggerKeyExchange(ssh), WS_SUCCESS);
     /* Framed, this stays inside the duplex queue. */
     while (ssh->keyingHold.length < DEFAULT_KEYING_HOLD_SZ / 4) {
@@ -4013,31 +4048,14 @@ static void TestRekeyReleaseReservesOnce(void)
                 (word32)sizeof(req) - 1, 0), WS_SUCCESS);
         held++;
     }
+    bigAllocs = RunCountedRekey(&harness);
 
-    rekeyBigAllocs = 0;
-    AssertIntEQ(wolfSSL_GetAllocators(&prevMf, &prevFf, &prevRf), 0);
-    AssertIntEQ(wolfSSL_SetAllocators(RekeyCountMalloc, RekeyCountFree,
-            RekeyCountRealloc), 0);
-    for (step = 0; step < REGRESS_MAX_HANDSHAKE_STEPS; step++) {
-        (void)wolfSSH_worker((step & 1) ? harness.client : harness.server,
-                NULL);
-        if (harness.clientIo.inbound.len == 0 &&
-                harness.serverIo.inbound.len == 0 &&
-                harness.client->isKeying == 0 &&
-                harness.server->isKeying == 0) {
-            break;
-        }
-    }
-    AssertIntEQ(wolfSSL_SetAllocators(prevMf, prevFf, prevRf), 0);
-
-    AssertIntEQ(harness.client->isKeying, 0);
-    AssertIntEQ(harness.server->isKeying, 0);
     AssertIntEQ(ssh->keyingHold.length, 0);
     /* NEWKEYS, then every held request. */
     AssertIntEQ(harness.client->rxMsgCount, held + 1);
     AssertIntEQ(harness.client->disconnected, 0);
     /* Growing per packet takes one per packet past the threshold. */
-    AssertTrue(rekeyBigAllocs <= 8);
+    AssertTrue(bigAllocs <= kexAllocs + 8);
 
     FreeKexReplyHarness(&harness);
 }
