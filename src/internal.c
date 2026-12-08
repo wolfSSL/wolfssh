@@ -17537,7 +17537,9 @@ static int SendKexGetSigningKey(WOLFSSH* ssh,
                                                 sigKeyBlock_ptr->sk.ed.q,
                                                 &sigKeyBlock_ptr->sk.ed.qSz );
 #ifdef HAVE_ED25519_MAKE_KEY
-                if (ret != 0 && !sigKeyBlock_ptr->sk.ed.key.pubKeySet) {
+                /* wolfSSL before 5.9.0 exports an unset public key without
+                 * an error, so check pubKeySet rather than ret. */
+                if (!sigKeyBlock_ptr->sk.ed.key.pubKeySet) {
                     /* Priv-only DER: Ed25519 public key is deterministically
                      * derivable from private seed. */
                     sigKeyBlock_ptr->sk.ed.qSz = ED25519_PUB_KEY_SIZE;
