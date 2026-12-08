@@ -3969,19 +3969,24 @@ static int RejectRootTransfer(WPASSWD* pPasswd, WOLFSSHD_CONFIG* usrConf,
 #endif /* WOLFSSH_SFTP || WOLFSSH_SCP */
 
 #ifndef WOLFSSHD_HANGUP_WAITS
-    /* 50 ms each */
+    /* idle waits of 50 ms each */
     #define WOLFSSHD_HANGUP_WAITS 10
+#endif
+#ifndef WOLFSSHD_HANGUP_SECS
+    #define WOLFSSHD_HANGUP_SECS 2
 #endif
 
 /* OpenSSH reports a server that closes ahead of it, so the client gets a
- * moment to hang up first. A peer that has answered the close and then goes
- * quiet is keeping the connection. Returns 1 once the peer is gone, else 0. */
-static int PeerHungUp(SOCKET_T fd, int answered)
+ * moment to hang up first. A peer that already answered the close and then
+ * goes quiet is keeping the connection. Returns 1 once the peer is gone. */
+static int PeerHungUp(SOCKET_T fd, int closeSeen)
 {
     WFD_SET_TYPE recvfds;
     struct timeval timeout;
-    char buf[256];
-    int waits;
+    time_t deadline = WTIME(NULL) + WOLFSSHD_HANGUP_SECS;
+    char buf[1024];
+    int waits = 0;
+    int reads = 0;
     int sel;
     int rcv;
 #ifdef USE_WINDOWS_API
@@ -3990,22 +3995,22 @@ static int PeerHungUp(SOCKET_T fd, int answered)
     int quiet = 0;
     int gone = 0;
 
-    for (waits = 0; !gone && !quiet && waits < WOLFSSHD_HANGUP_WAITS;
-            waits++) {
+    /* Input the client had queued is read without using up the idle waits.
+     * The read cap covers two default windows of it. */
+    while (!gone && !quiet && waits < WOLFSSHD_HANGUP_WAITS && reads < 256 &&
+            WTIME(NULL) < deadline) {
         WFD_ZERO(&recvfds);
         WFD_SET(fd, &recvfds);
         timeout.tv_sec = 0;
         timeout.tv_usec = 50000;
         sel = wSelect((int)fd + 1, &recvfds, NULL, NULL, &timeout);
         if (sel > 0) {
+            reads++;
             rcv = (int)recv(fd, buf, (int)sizeof(buf), 0);
-            if (rcv > 0) {
-                answered = 1;
-            }
-            else if (rcv == 0) {
+            if (rcv == 0) {
                 gone = 1;
             }
-            else {
+            else if (rcv < 0) {
             #ifdef USE_WINDOWS_API
                 err = WSAGetLastError();
                 if (err != WSAEWOULDBLOCK && err != WSAEINTR) {
@@ -4019,8 +4024,11 @@ static int PeerHungUp(SOCKET_T fd, int answered)
             #endif
             }
         }
-        else if (sel == 0) {
-            quiet = answered;
+        else {
+            waits++;
+            if (sel == 0) {
+                quiet = closeSeen;
+            }
         }
     }
 
@@ -4197,12 +4205,12 @@ static void* HandleConnection(void* arg)
     #endif
 
         if (ret != WS_FATAL_ERROR) {
-            sessionRan = 1;
             switch (wolfSSH_GetSessionType(ssh)) {
                 case WOLFSSH_SESSION_SHELL:
                 #ifdef WOLFSSH_SHELL
                     if (ret == WS_SUCCESS) {
                         wolfSSH_Log(WS_LOG_INFO, "[SSHD] Entering new shell");
+                        sessionRan = 1;
                         ret = SHELL_Subsystem(conn, ssh, pPasswd, usrConf,
                                 NULL);
                     }
@@ -4238,6 +4246,7 @@ static void* HandleConnection(void* arg)
                                 ret = WS_FATAL_ERROR;
                             }
                             else {
+                                sessionRan = 1;
                                 ret = SFTP_Subsystem(conn, ssh, pPasswd,
                                         usrConf);
                             }
@@ -4265,6 +4274,7 @@ static void* HandleConnection(void* arg)
                             else {
                                 /* Intentional: SCP grants no more than the
                                  * SFTP access already permitted above. */
+                                sessionRan = 1;
                                 ret = SCP_Subsystem(conn, ssh, pPasswd,
                                         usrConf);
                             }
@@ -4290,6 +4300,7 @@ static void* HandleConnection(void* arg)
                         wolfSSH_Log(WS_LOG_INFO,
                             "[SSHD] Entering exec session [%s]",
                                 wolfSSH_GetSessionCommand(ssh));
+                        sessionRan = 1;
                         ret = SHELL_Subsystem(conn, ssh, pPasswd, usrConf,
                                 wolfSSH_GetSessionCommand(ssh));
                     }
@@ -4314,6 +4325,7 @@ static void* HandleConnection(void* arg)
                         else {
                             /* Intentional: SCP grants no more than the
                              * SFTP access already permitted above. */
+                            sessionRan = 1;
                             ret = SCP_Subsystem(conn, ssh, pPasswd, usrConf);
                         }
                     #else
@@ -4329,7 +4341,6 @@ static void* HandleConnection(void* arg)
                         "[SSHD] Unknown or build not supporting session type "
                         "found");
                     ret = WS_NOT_COMPILED;
-                    sessionRan = 0;
             }
         }
 

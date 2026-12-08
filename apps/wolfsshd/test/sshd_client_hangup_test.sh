@@ -70,6 +70,20 @@ for i in 1 2 3 4 5; do
     fi
 done
 
+# Input the command never read is still queued when it ends, and must not
+# use up the wait.
+for i in 1 2 3; do
+    OUT=`head -c 65536 /dev/zero | timeout 20 ssh "${SSH_OPTS[@]}" \
+        "${NOMUX[@]}" "$USER_NAME@$HOST" 'echo done; exit 3' \
+        2>> "$KEYDIR/ssh.err"`
+    RESULT=$?
+    if [ "$RESULT" != 3 ] || [ "$OUT" != "done" ]; then
+        echo "queued input, run $i: got '$OUT' and exit status $RESULT"
+        cat "$KEYDIR/ssh.err"
+        exit 1
+    fi
+done
+
 if grep -q "closed by remote host" "$KEYDIR/ssh.err"; then
     echo "wolfSSHd closed the connection ahead of the client:"
     cat "$KEYDIR/ssh.err"
