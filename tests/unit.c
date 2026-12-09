@@ -27018,6 +27018,99 @@ static int test_ParseRSAPubKey(void)
     return failures;
 }
 
+#ifndef WOLFSSH_NO_ECDSA_SHA2_NISTP256
+
+/* string "ssh-ed25519" | string A, from keys/gretel-key-ed25519.pub */
+static const byte ed25519PubKeyBlob[] = {
+    0x00, 0x00, 0x00, 0x0B, 0x73, 0x73, 0x68, 0x2D, 0x65, 0x64, 0x32, 0x35,
+    0x35, 0x31, 0x39, 0x00, 0x00, 0x00, 0x20, 0x50, 0xFC, 0x07, 0x08, 0xAB,
+    0xFB, 0xE8, 0x33, 0x34, 0x99, 0xA2, 0x7F, 0xDA, 0x28, 0x01, 0x97, 0x5A,
+    0x46, 0x2B, 0x05, 0x66, 0x39, 0x69, 0xF5, 0x75, 0x36, 0xB1, 0xE6, 0x9E,
+    0x73, 0xBF, 0xE6,
+};
+
+/* A host key blob of one type offered under another type's host key
+ * algorithm is rejected by its format name, before any key is built. An
+ * RSA parser that skipped the name took an ecdsa-sha2-nistp256 blob as
+ * e = "nistp256" and n = the curve point. */
+static int test_ParseHostKeyCrossType(void)
+{
+    WOLFSSH_CTX* ctx = NULL;
+    WOLFSSH* ssh = NULL;
+    byte rsaBlob[sizeof(userAuthRsaPubKeyBlob)];
+    byte eccBlob[sizeof(eccPubKeyBlob)];
+    byte edBlob[sizeof(ed25519PubKeyBlob)];
+    int ret;
+    int failures = 0;
+
+    ctx = wolfSSH_CTX_new(WOLFSSH_ENDPOINT_CLIENT, NULL);
+    if (ctx == NULL)
+        return 1;
+    ssh = wolfSSH_new(ctx);
+    if (ssh == NULL || ssh->handshake == NULL) {
+        wolfSSH_free(ssh);
+        wolfSSH_CTX_free(ctx);
+        return 1;
+    }
+
+    WMEMCPY(rsaBlob, userAuthRsaPubKeyBlob, sizeof(rsaBlob));
+    WMEMCPY(eccBlob, eccPubKeyBlob, sizeof(eccBlob));
+    WMEMCPY(edBlob, ed25519PubKeyBlob, sizeof(edBlob));
+
+    ssh->handshake->pubKeyId = ID_RSA_SHA2_256;
+    ret = wolfSSH_TestParseRSAPubKey(ssh, eccBlob, (word32)sizeof(eccBlob));
+    if (ret != WS_INVALID_ALGO_ID) {
+        fprintf(stderr, "\t\"ecdsa blob as rsa\" FAIL: got %d, expected %d\n",
+                ret, WS_INVALID_ALGO_ID);
+        failures++;
+    }
+    ret = wolfSSH_TestParseRSAPubKey(ssh, edBlob, (word32)sizeof(edBlob));
+    if (ret != WS_INVALID_ALGO_ID) {
+        fprintf(stderr, "\t\"ed25519 blob as rsa\" FAIL: got %d, "
+                "expected %d\n", ret, WS_INVALID_ALGO_ID);
+        failures++;
+    }
+
+    ssh->handshake->pubKeyId = ID_ECDSA_SHA2_NISTP256;
+    ret = wolfSSH_TestParseECCPubKey(ssh, rsaBlob, (word32)sizeof(rsaBlob));
+    if (ret != WS_INVALID_ALGO_ID) {
+        fprintf(stderr, "\t\"rsa blob as ecdsa\" FAIL: got %d, expected %d\n",
+                ret, WS_INVALID_ALGO_ID);
+        failures++;
+    }
+    ret = wolfSSH_TestParseECCPubKey(ssh, edBlob, (word32)sizeof(edBlob));
+    if (ret != WS_INVALID_ALGO_ID) {
+        fprintf(stderr, "\t\"ed25519 blob as ecdsa\" FAIL: got %d, "
+                "expected %d\n", ret, WS_INVALID_ALGO_ID);
+        failures++;
+    }
+
+#ifndef WOLFSSH_NO_ED25519
+    ssh->handshake->pubKeyId = ID_ED25519;
+    ret = wolfSSH_TestParseEd25519PubKey(ssh, rsaBlob,
+            (word32)sizeof(rsaBlob));
+    if (ret != WS_INVALID_ALGO_ID) {
+        fprintf(stderr, "\t\"rsa blob as ed25519\" FAIL: got %d, "
+                "expected %d\n", ret, WS_INVALID_ALGO_ID);
+        failures++;
+    }
+    ret = wolfSSH_TestParseEd25519PubKey(ssh, eccBlob,
+            (word32)sizeof(eccBlob));
+    if (ret != WS_INVALID_ALGO_ID) {
+        fprintf(stderr, "\t\"ecdsa blob as ed25519\" FAIL: got %d, "
+                "expected %d\n", ret, WS_INVALID_ALGO_ID);
+        failures++;
+    }
+#endif
+
+    wolfSSH_free(ssh);
+    wolfSSH_CTX_free(ctx);
+
+    return failures;
+}
+
+#endif /* !WOLFSSH_NO_ECDSA_SHA2_NISTP256 */
+
 #ifdef WOLFSSH_CERTS
 
 /* DoUserAuthRequestRsaCert() parses the signature blob the same way as
@@ -31043,6 +31136,12 @@ int wolfSSH_UnitTest(int argc, char** argv)
     printf("ParseRSAPubKey: %s\n",
             (unitResult == 0 ? "SUCCESS" : "FAILED"));
     testResult = testResult || unitResult;
+#ifndef WOLFSSH_NO_ECDSA_SHA2_NISTP256
+    unitResult = test_ParseHostKeyCrossType();
+    printf("ParseHostKeyCrossType: %s\n",
+            (unitResult == 0 ? "SUCCESS" : "FAILED"));
+    testResult = testResult || unitResult;
+#endif
 #ifdef WOLFSSH_CERTS
     unitResult = test_DoUserAuthRequestRsaCert();
     printf("DoUserAuthRequestRsaCert: %s\n",
