@@ -895,6 +895,32 @@ static word32 LoadFileBuffer(const char* path, byte* buf, word32 bufSz)
 #define REGRESS_MUTATE_TERRAPIN_PRE_KEXDH 11
 /* A zero byte appended to the host key signature data. */
 #define REGRESS_MUTATE_SIG_TRAIL 12
+/* Replace the X25519 share in e or f with a small-order point. */
+#define REGRESS_MUTATE_E_X25519_LOW_ORDER 13
+#define REGRESS_MUTATE_F_X25519_LOW_ORDER 14
+
+#define REGRESS_X25519_SZ 32U
+
+#if !defined(WOLFSSH_NO_CURVE25519_SHA256) || \
+    !defined(WOLFSSH_NO_CURVE25519_MLKEM768_SHA256)
+#define REGRESS_X25519_LOW_ORDER
+/* Order-8 points that pass wc_curve25519_check_public(); each yields an
+ * all-zero shared secret. */
+static const byte regressX25519LowOrder[2][REGRESS_X25519_SZ] = {
+    {
+        0xe0, 0xeb, 0x7a, 0x7c, 0x3b, 0x41, 0xb8, 0xae,
+        0x16, 0x56, 0xe3, 0xfa, 0xf1, 0x9f, 0xc4, 0x6a,
+        0xda, 0x09, 0x8d, 0xeb, 0x9c, 0x32, 0xb1, 0xfd,
+        0x86, 0x62, 0x05, 0x16, 0x5f, 0x49, 0xb8, 0x00
+    },
+    {
+        0x5f, 0x9c, 0x95, 0xbc, 0xa3, 0x50, 0x8c, 0x24,
+        0xb1, 0xd0, 0xb1, 0x55, 0x9c, 0x83, 0xef, 0x5b,
+        0x04, 0x44, 0x5c, 0xc4, 0x58, 0x1c, 0x8e, 0x86,
+        0xd8, 0x22, 0x4e, 0xdd, 0xd0, 0x9f, 0x11, 0x57
+    }
+};
+#endif
 
 /* 4 (len) + 1 (padLen) + 1 (msgId) + 4 (empty string payload) + 6 (pad) */
 #define REGRESS_INJECT_PACKET_SZ 16U
@@ -923,6 +949,8 @@ typedef struct {
     byte scratch[REGRESS_MUTATION_SCRATCH_SZ];
     word32 scratchSz;
     byte mode;
+    /* Point for the X25519_LOW_ORDER modes */
+    const byte* x25519Point;
     /* Terrapin bookkeeping */
     byte injectMsgId;
     word32 injectedPackets;
@@ -1094,10 +1122,22 @@ static int LocateSinglePacketPayload(const byte* packet, word32 packetSz,
     return 1;
 }
 
+/* Append key as a string, its trailing X25519 share replaced by point. The
+ * share is last in the hybrid too. */
+static word32 AppendLowOrderShare(byte* buf, word32 bufSz, word32 idx,
+        const byte* key, word32 keySz, const byte* point)
+{
+    AssertNotNull(point);
+    AssertTrue(keySz >= REGRESS_X25519_SZ);
+    idx = AppendUint32(buf, bufSz, idx, keySz);
+    idx = AppendData(buf, bufSz, idx, key, keySz - REGRESS_X25519_SZ);
+    return AppendData(buf, bufSz, idx, point, REGRESS_X25519_SZ);
+}
+
 /* SIG_NAME replaces the signature name; SIG_DATA flips a signature byte. */
 static int RewriteSingleKexDhReplyPacket(const byte* packet, word32 packetSz,
-        byte mode, const char* replacement, byte* out, word32 outSz,
-        word32* outLen)
+        byte mode, const char* replacement, const byte* point, byte* out,
+        word32 outSz, word32* outLen)
 {
     const byte* payload;
     const byte* pubKey;
@@ -1195,12 +1235,15 @@ static int RewriteSingleKexDhReplyPacket(const byte* packet, word32 packetSz,
         innerSigSz = AppendUint32(innerSig, sizeof(innerSig), innerSigSz,
                 sigNameSz);
     }
-    else if (mode == REGRESS_MUTATE_F_TRUNC) {
-        /* Signature blob is copied through untouched; only f shrinks below. */
+    else if (mode == REGRESS_MUTATE_F_TRUNC ||
+            mode == REGRESS_MUTATE_F_X25519_LOW_ORDER) {
+        /* Signature blob is copied through untouched; only f changes. */
         if (fSz == 0) {
             return WS_PARSE_E;
         }
-        fSz--;
+        if (mode == REGRESS_MUTATE_F_TRUNC) {
+            fSz--;
+        }
         innerSigSz = AppendBlob(innerSig, sizeof(innerSig), innerSigSz,
                 sigName, sigNameSz);
         innerSigSz = AppendBlob(innerSig, sizeof(innerSig), innerSigSz,
@@ -1216,7 +1259,14 @@ static int RewriteSingleKexDhReplyPacket(const byte* packet, word32 packetSz,
     outerIdx = 0;
     outerIdx = AppendBlob(payloadBuf, sizeof(payloadBuf), outerIdx,
             pubKey, pubKeySz);
-    outerIdx = AppendBlob(payloadBuf, sizeof(payloadBuf), outerIdx, f, fSz);
+    if (mode == REGRESS_MUTATE_F_X25519_LOW_ORDER) {
+        outerIdx = AppendLowOrderShare(payloadBuf, sizeof(payloadBuf),
+                outerIdx, f, fSz, point);
+    }
+    else {
+        outerIdx = AppendBlob(payloadBuf, sizeof(payloadBuf), outerIdx, f,
+                fSz);
+    }
     outerIdx = AppendBlob(payloadBuf, sizeof(payloadBuf), outerIdx,
             innerSig, innerSigSz);
     *outLen = WrapPacket(MSGID_KEXDH_REPLY, payloadBuf, outerIdx, out, outSz);
@@ -1225,8 +1275,8 @@ static int RewriteSingleKexDhReplyPacket(const byte* packet, word32 packetSz,
 }
 
 static int RewriteKexDhReplyPacket(const byte* packet, word32 packetSz,
-        byte mode, const char* replacement, byte* out, word32 outSz,
-        word32* outLen)
+        byte mode, const char* replacement, const byte* point, byte* out,
+        word32 outSz, word32* outLen)
 {
     word32 offset = 0;
 
@@ -1244,7 +1294,8 @@ static int RewriteKexDhReplyPacket(const byte* packet, word32 packetSz,
 
         if (packet[offset + UINT32_SZ + PAD_LENGTH_SZ] == MSGID_KEXDH_REPLY) {
             rewriteRet = RewriteSingleKexDhReplyPacket(packet + offset,
-                    curPacketSz, mode, replacement, out, outSz, outLen);
+                    curPacketSz, mode, replacement, point, out, outSz,
+                    outLen);
             if (rewriteRet <= 0) {
                 return rewriteRet;
             }
@@ -1266,9 +1317,10 @@ static int RewriteKexDhReplyPacket(const byte* packet, word32 packetSz,
     return 0;
 }
 
-/* Drop one byte from the peer public key string e of a KEXDH_INIT. */
+/* Rewrite the peer public key string e of a KEXDH_INIT. */
 static int RewriteSingleKexDhInitPacket(const byte* packet, word32 packetSz,
-        byte mode, byte* out, word32 outSz, word32* outLen)
+        byte mode, const byte* point, byte* out, word32 outSz,
+        word32* outLen)
 {
     const byte* payload;
     const byte* e;
@@ -1300,6 +1352,10 @@ static int RewriteSingleKexDhInitPacket(const byte* packet, word32 packetSz,
      * DoKexDhInit's range check rejects. E_TRUNC drops one byte instead. */
     if (mode == REGRESS_MUTATE_E_EMPTY) {
         outerIdx = AppendBlob(payloadBuf, sizeof(payloadBuf), outerIdx, e, 0);
+    }
+    else if (mode == REGRESS_MUTATE_E_X25519_LOW_ORDER) {
+        outerIdx = AppendLowOrderShare(payloadBuf, sizeof(payloadBuf),
+                outerIdx, e, eSz, point);
     }
     else {
         outerIdx = AppendBlob(payloadBuf, sizeof(payloadBuf), outerIdx, e,
@@ -1560,11 +1616,12 @@ static int IsTerrapinMode(byte mode)
             mode == REGRESS_MUTATE_TERRAPIN_PRE_KEXDH;
 }
 
-/* E_TRUNC, E_EMPTY, TERRAPIN_C2S and TERRAPIN_PRE_KEXDH rewrite the
- * client's messages; the rest rewrite the server's. */
+/* The E_ modes, TERRAPIN_C2S and TERRAPIN_PRE_KEXDH rewrite the client's
+ * messages; the rest rewrite the server's. */
 static int MutatorTargetsEndpoint(byte mode, byte isServer)
 {
     if (mode == REGRESS_MUTATE_E_TRUNC || mode == REGRESS_MUTATE_E_EMPTY ||
+            mode == REGRESS_MUTATE_E_X25519_LOW_ORDER ||
             mode == REGRESS_MUTATE_TERRAPIN_C2S ||
             mode == REGRESS_MUTATE_TERRAPIN_PRE_KEXDH) {
         return !isServer;
@@ -1700,10 +1757,12 @@ static int DuplexSend(WOLFSSH* ssh, void* buf, word32 sz, void* ctx)
         int mutateRet;
 
         if (endpoint->mutator->mode == REGRESS_MUTATE_E_TRUNC ||
-                endpoint->mutator->mode == REGRESS_MUTATE_E_EMPTY) {
+                endpoint->mutator->mode == REGRESS_MUTATE_E_EMPTY ||
+                endpoint->mutator->mode == REGRESS_MUTATE_E_X25519_LOW_ORDER) {
             /* KEXDH_INIT is never bundled, so no packet scan is needed. */
             mutateRet = RewriteSingleKexDhInitPacket(output, outputSz,
-                    endpoint->mutator->mode, endpoint->mutator->scratch,
+                    endpoint->mutator->mode, endpoint->mutator->x25519Point,
+                    endpoint->mutator->scratch,
                     (word32)sizeof(endpoint->mutator->scratch), &mutatedSz);
         }
 #ifdef REGRESS_GEX_KEX_ALGO
@@ -1718,6 +1777,7 @@ static int DuplexSend(WOLFSSH* ssh, void* buf, word32 sz, void* ctx)
         else {
             mutateRet = RewriteKexDhReplyPacket(output, outputSz,
                     endpoint->mutator->mode, endpoint->mutator->replaceName,
+                    endpoint->mutator->x25519Point,
                     endpoint->mutator->scratch,
                     (word32)sizeof(endpoint->mutator->scratch), &mutatedSz);
         }
@@ -2739,6 +2799,68 @@ static void TestKexHybridReplyTruncatedFSendsDisconnect(void)
     FreeKexReplyHarness(&harness);
 }
 #endif /* REGRESS_HYBRID_KEX_ALGO */
+
+#ifdef REGRESS_X25519_LOW_ORDER
+/* A small-order X25519 share makes the receiver fail the KEX with
+ * KEY_EXCHANGE_FAILED, whatever wolfSSL is linked. E_ mutates the client's
+ * share, so the server refuses; F_ the reverse. */
+static void AssertX25519LowOrderSendsDisconnect(const char* kexAlgo,
+        byte mode, const byte* point)
+{
+    KexReplyHarness harness;
+    KexReplyRunResult result;
+    byte serverRefuses = (mode == REGRESS_MUTATE_E_X25519_LOW_ORDER);
+    WOLFSSH* refuser;
+    DuplexEndpoint* refuserIo;
+    int refuserErr;
+
+    InitKexReplyHarnessKex(&harness, kexAlgo, REGRESS_DEFAULT_KEY_ALGO,
+            REGRESS_DEFAULT_KEY_PATH, 1, mode, NULL, 0);
+    harness.mutator.x25519Point = point;
+    RunKexReplyHandshake(&harness, &result);
+
+    refuser = serverRefuses ? harness.server : harness.client;
+    refuserIo = serverRefuses ? &harness.serverIo : &harness.clientIo;
+    refuserErr = serverRefuses ? result.serverErr : result.clientErr;
+
+    AssertIntEQ(harness.mutator.parseError, 0);
+    AssertIntEQ(harness.mutator.mutatedPackets, 1);
+    AssertFalse(result.clientSuccess);
+    AssertFalse(result.serverSuccess);
+    AssertIntEQ(refuserErr, WS_CRYPTO_FAILED);
+    AssertTrue(refuserIo->sawDisconnect);
+    AssertIntEQ(refuserIo->disconnectReason,
+            WOLFSSH_DISCONNECT_KEY_EXCHANGE_FAILED);
+    AssertTrue(KexSecretWiped(refuser));
+
+    FreeKexReplyHarness(&harness);
+}
+
+static void TestKexX25519LowOrderSendsDisconnect(void)
+{
+    static const char* kexAlgos[] = {
+    #ifndef WOLFSSH_NO_CURVE25519_SHA256
+        "curve25519-sha256",
+    #endif
+    #ifndef WOLFSSH_NO_CURVE25519_MLKEM768_SHA256
+        "mlkem768x25519-sha256",
+    #endif
+    };
+    word32 i, j;
+
+    for (i = 0; i < (word32)(sizeof(kexAlgos) / sizeof(kexAlgos[0])); i++) {
+        for (j = 0; j < (word32)(sizeof(regressX25519LowOrder) /
+                sizeof(regressX25519LowOrder[0])); j++) {
+            AssertX25519LowOrderSendsDisconnect(kexAlgos[i],
+                    REGRESS_MUTATE_E_X25519_LOW_ORDER,
+                    regressX25519LowOrder[j]);
+            AssertX25519LowOrderSendsDisconnect(kexAlgos[i],
+                    REGRESS_MUTATE_F_X25519_LOW_ORDER,
+                    regressX25519LowOrder[j]);
+        }
+    }
+}
+#endif /* REGRESS_X25519_LOW_ORDER */
 
 #ifdef REGRESS_GEX_KEX_ALGO
 /* A GEX group below the floor this client enforces (RFC 8270) ends the key
@@ -26864,6 +26986,9 @@ int main(int argc, char** argv)
     #endif
     #ifdef REGRESS_HYBRID_KEX_ALGO
     TestKexHybridReplyTruncatedFSendsDisconnect();
+    #endif
+    #ifdef REGRESS_X25519_LOW_ORDER
+    TestKexX25519LowOrderSendsDisconnect();
     #endif
     #ifdef REGRESS_GEX_KEX_ALGO
     TestKexDhGexGroupShrunkPrimeSendsDisconnect();

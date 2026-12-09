@@ -8585,6 +8585,24 @@ static WS_MAYBE_UNUSED int IsLocalCryptoFault(int wcRet)
 }
 
 
+#if !defined(WOLFSSH_NO_CURVE25519_SHA256) || \
+    !defined(WOLFSSH_NO_CURVE25519_MLKEM768_SHA256)
+/* RFC 8731 sec. 3: refuse an all-zero X25519 secret. wolfSSL before 5.9.2
+ * does not check by default. */
+static WS_MAYBE_UNUSED int CheckCurve25519SharedSecret(const byte* k,
+        word32 kSz)
+{
+    static const byte zero[CURVE25519_KEYSIZE] = { 0 };
+
+    if (kSz != CURVE25519_KEYSIZE
+            || WS_CONSTANTCOMPARE(k, zero, CURVE25519_KEYSIZE) == 0) {
+        return WS_CRYPTO_FAILED;
+    }
+    return WS_SUCCESS;
+}
+#endif
+
+
 /* KeyAgreeDh_client
  * hashId - wolfCrypt hash type ID used
  * f - peer public key
@@ -8786,6 +8804,9 @@ static int KeyAgreeCurve25519_client(WOLFSSH* ssh, byte hashId,
                   &ssh->handshake->privKey.curve25519, &pub,
                   ssh->k, &ssh->kSz, EC25519_LITTLE_ENDIAN);
         PRIVATE_KEY_LOCK();
+        if (ret == 0) {
+            ret = CheckCurve25519SharedSecret(ssh->k, ssh->kSz);
+        }
         if (ret != 0) {
             /* Local faults (RNG, HSM, memory) are logged at ERROR;
              * peer-driven rejects stay at DEBUG so a remote peer
@@ -8931,6 +8952,10 @@ static int KeyAgreeEcdhMlKem_client(WOLFSSH* ssh, byte hashId,
                     &tmp_kSz, EC25519_LITTLE_ENDIAN);
             PRIVATE_KEY_LOCK();
             ssh->kSz = length_sharedsecret + tmp_kSz;
+            if (ret == 0) {
+                ret = CheckCurve25519SharedSecret(
+                        ssh->k + length_sharedsecret, tmp_kSz);
+            }
         }
         if (x25519KeyInited)
             wc_curve25519_free(x25519_key_ptr);
@@ -18450,6 +18475,8 @@ static int KeyAgreeCurve25519_server(WOLFSSH* ssh, byte hashId,
         ret = wc_curve25519_shared_secret_ex(privKey, pubKey,
                   ssh->k, &ssh->kSz, EC25519_LITTLE_ENDIAN);
         PRIVATE_KEY_LOCK();
+        if (ret == 0)
+            ret = CheckCurve25519SharedSecret(ssh->k, ssh->kSz);
     }
     if (privKeyInited)
         wc_curve25519_free(privKey);
@@ -18635,6 +18662,10 @@ static int KeyAgreeEcdhMlKem_server(WOLFSSH* ssh, byte hashId,
                     EC25519_LITTLE_ENDIAN);
             PRIVATE_KEY_LOCK();
             ssh->kSz = length_sharedsecret + tmp_kSz;
+            if (ret == 0) {
+                ret = CheckCurve25519SharedSecret(
+                        ssh->k + length_sharedsecret, tmp_kSz);
+            }
         }
         if (x25519PrivKeyInited)
             wc_curve25519_free(x25519PrivKey);
