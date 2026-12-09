@@ -3975,6 +3975,13 @@ static int RejectRootTransfer(WPASSWD* pPasswd, WOLFSSHD_CONFIG* usrConf,
 #ifndef WOLFSSHD_HANGUP_SECS
     #define WOLFSSHD_HANGUP_SECS 2
 #endif
+#ifndef WOLFSSHD_HANGUP_BUF_SZ
+    #define WOLFSSHD_HANGUP_BUF_SZ 1024
+#endif
+#ifndef WOLFSSHD_HANGUP_READS
+    /* two default windows of queued input at WOLFSSHD_HANGUP_BUF_SZ a read */
+    #define WOLFSSHD_HANGUP_READS 256
+#endif
 
 /* OpenSSH reports a server that closes ahead of it, so the client gets a
  * moment to hang up first. A peer that already answered the close and then
@@ -3983,8 +3990,8 @@ static int PeerHungUp(SOCKET_T fd, int closeSeen)
 {
     WFD_SET_TYPE recvfds;
     struct timeval timeout;
-    time_t deadline = WTIME(NULL) + WOLFSSHD_HANGUP_SECS;
-    char buf[1024];
+    time_t deadline;
+    char buf[WOLFSSHD_HANGUP_BUF_SZ];
     int waits = 0;
     int reads = 0;
     int sel;
@@ -3995,10 +4002,11 @@ static int PeerHungUp(SOCKET_T fd, int closeSeen)
     int quiet = 0;
     int gone = 0;
 
-    /* Input the client had queued is read without using up the idle waits.
-     * The read cap covers two default windows of it. */
-    while (!gone && !quiet && waits < WOLFSSHD_HANGUP_WAITS && reads < 256 &&
-            WTIME(NULL) < deadline) {
+    deadline = WTIME(NULL) + WOLFSSHD_HANGUP_SECS;
+
+    /* Input the client had queued is read without using up the idle waits. */
+    while (!gone && !quiet && waits < WOLFSSHD_HANGUP_WAITS &&
+            reads < WOLFSSHD_HANGUP_READS && WTIME(NULL) < deadline) {
         WFD_ZERO(&recvfds);
         WFD_SET(fd, &recvfds);
         timeout.tv_sec = 0;
