@@ -840,6 +840,25 @@ enum NameIdType {
         #define MAX_KEX_KEY_SZ (WOLFSSH_DEFAULT_GEXDH_MAX / 8)
     #endif
 #endif
+/* k and x are written at full size with no runtime bound, so an override must
+ * hold every enabled fixed DH group and ML-KEM private key. GEX caps itself. */
+#if !defined(WOLFSSH_NO_DH_GROUP1_SHA1) && MAX_KEX_KEY_SZ < 128
+    #error "MAX_KEX_KEY_SZ too small for DH group 1 (1024-bit p)"
+#endif
+#if (!defined(WOLFSSH_NO_DH_GROUP14_SHA1) || \
+     !defined(WOLFSSH_NO_DH_GROUP14_SHA256)) && MAX_KEX_KEY_SZ < 256
+    #error "MAX_KEX_KEY_SZ too small for DH group 14 (2048-bit p)"
+#endif
+#if !defined(WOLFSSH_NO_DH_GROUP16_SHA512) && MAX_KEX_KEY_SZ < 512
+    #error "MAX_KEX_KEY_SZ too small for DH group 16 (4096-bit p)"
+#endif
+#if !defined(WOLFSSH_NO_NISTP384_MLKEM1024_SHA384) && MAX_KEX_KEY_SZ < 3168
+    #error "MAX_KEX_KEY_SZ too small for the ML-KEM-1024 private key"
+#endif
+#if (!defined(WOLFSSH_NO_NISTP256_MLKEM768_SHA256) || \
+     !defined(WOLFSSH_NO_CURVE25519_MLKEM768_SHA256)) && MAX_KEX_KEY_SZ < 2400
+    #error "MAX_KEX_KEY_SZ too small for the ML-KEM-768 private key"
+#endif
 #ifndef WOLFSSH_MR_ROUNDS
     #define WOLFSSH_MR_ROUNDS 8
 #endif
