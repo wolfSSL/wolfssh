@@ -167,8 +167,8 @@
 #define WOLFSSH_TEST_PREAD_PWRITE
 #endif
 
-/* The SFTP put regression drives a client session over a scratch file, so it
- * needs mkstemp() and a mounted filesystem. */
+/* The SFTP client tests that move a scratch file need mkstemp() and a
+ * mounted filesystem. The reply-replay tests need neither. */
 #if defined(WOLFSSH_SFTP) && !defined(NO_WOLFSSH_CLIENT) && \
     !defined(NO_FILESYSTEM) && !defined(USE_WINDOWS_API) && \
     !defined(WOLFSSL_NUCLEUS) && !defined(WOLFSSH_ZEPHYR) && \
@@ -28567,7 +28567,6 @@ static int test_SftpClientRecvInitVersion(void)
 }
 
 
-#ifdef WOLFSSH_TEST_SFTP_PUT
 /* Builds an SFTP reply in "out": the 9 byte header carrying the request id
  * where a VERSION message carries the version, then payloadSz trailing bytes
  * for the caller to fill. Returns the size written, or 0 if it does not fit. */
@@ -28579,6 +28578,7 @@ static word32 SftpBuildReply(byte* out, word32 outSz, byte type, word32 reqId,
 }
 
 
+#ifdef WOLFSSH_TEST_SFTP_PUT
 /* This bare session sends unencrypted SSH CHANNEL_DATA packets. Count
  * CLOSE requests carrying the one-byte handle returned by the fixture. */
 static int SftpPutCountClose(WOLFSSH* ssh, void* buf, word32 sz, void* ctx)
@@ -28776,6 +28776,7 @@ static int test_SftpClientPutWriteStatusFail(void)
 
     return 0;
 }
+#endif /* WOLFSSH_TEST_SFTP_PUT */
 
 /* Stage a complete STATUS reply on the existing in-memory client channel. */
 static int SftpGetStatus(WOLFSSH* ssh, word32 id, word32 status)
@@ -28792,6 +28793,7 @@ static int SftpGetStatus(WOLFSSH* ssh, word32 id, word32 status)
 }
 
 
+#ifdef WOLFSSH_TEST_SFTP_PUT
 enum SftpGetCleanupMode {
     GET_LOCAL_OPEN_FAIL,
     GET_READ_FAIL,
@@ -28953,6 +28955,7 @@ static int test_SftpGetCleanup(void)
     }
     return 0;
 }
+#endif /* WOLFSSH_TEST_SFTP_PUT */
 
 
 /* Stage a HANDLE reply carrying the one byte handle "h". */
@@ -28994,6 +28997,7 @@ static int SftpPutName(WOLFSSH* ssh, word32 id, const char* name)
 }
 
 
+#ifdef WOLFSSH_TEST_SFTP_PUT
 /* An interrupted GET holds its local file open. Freeing the session must
  * close it. */
 static int test_SftpGetFreeClosesLocal(void)
@@ -29107,6 +29111,7 @@ done:
     unlink(path);
     return result;
 }
+#endif /* WOLFSSH_TEST_SFTP_PUT */
 
 
 /* STAT must fail on an ATTRS reply whose flags promise more than it holds. */
@@ -29656,6 +29661,7 @@ static int test_SftpClientStateTeardown(void)
 }
 #endif /* WOLFSSH_TEST_CAPTURING_ALLOCATOR */
 
+#ifdef WOLFSSH_TEST_SFTP_PUT
 /* Inject a real fread error by replacing the input descriptor with a
  * write-only descriptor. No access to the private PUT state is needed. */
 typedef struct SftpPutReadIo {
@@ -29840,6 +29846,7 @@ static int test_SftpPutReadError(void)
     }
     return 0;
 }
+#endif /* WOLFSSH_TEST_SFTP_PUT */
 
 enum SftpReplyIdOp {
     REPLY_ID_REMOVE,
@@ -30051,8 +30058,6 @@ static int test_SftpReplyId(void)
     }
     return 0;
 }
-
-#endif /* WOLFSSH_TEST_SFTP_PUT */
 
 /* Builds an SFTP DATA reply in "out": the 9 byte header carrying the request
  * id where a VERSION message carries the version, then the data string as the
@@ -32399,6 +32404,12 @@ int wolfSSH_UnitTest(int argc, char** argv)
             unitResult == 0 ? "SUCCESS" : "FAILED");
     testResult = testResult || unitResult;
 
+    unitResult = test_SftpClientPutWriteStatusFail();
+    printf("SftpClientPutWriteStatusFail: %s\n",
+            (unitResult == 0 ? "SUCCESS" : "FAILED"));
+    testResult = testResult || unitResult;
+#endif
+
     unitResult = test_SftpStatBadAttrs();
     printf("SftpStatBadAttrs: %s\n", unitResult == 0 ? "SUCCESS" : "FAILED");
     testResult = testResult || unitResult;
@@ -32422,15 +32433,9 @@ int wolfSSH_UnitTest(int argc, char** argv)
     testResult = testResult || unitResult;
 #endif
 
-    unitResult = test_SftpClientPutWriteStatusFail();
-    printf("SftpClientPutWriteStatusFail: %s\n",
-            (unitResult == 0 ? "SUCCESS" : "FAILED"));
-    testResult = testResult || unitResult;
-
     unitResult = test_SftpReplyId();
     printf("SftpReplyId: %s\n", unitResult == 0 ? "SUCCESS" : "FAILED");
     testResult = testResult || unitResult;
-#endif
 
     unitResult = test_SftpSendReadPacketSplit();
     printf("SftpSendReadPacketSplit: %s\n",
