@@ -147,7 +147,11 @@ typedef int (*WS_CallbackScpRecv)(WOLFSSH* ssh, int state,
  *
  * WS_SCP_ABORT, or any other negative error, sends the message as an error
  * record, and that code becomes the session error. Mid-file the transfer is
- * dropped instead. */
+ * dropped instead.
+ *
+ * A name holding a newline would split its record, so the library ends the
+ * transfer with an error record rather than send it; the default callback
+ * skips such an entry instead. */
 typedef int (*WS_CallbackScpSend)(WOLFSSH* ssh, int state,
                                   const char* peerRequest, char* fileName,
                                   word32 fileNameSz, word64* mTime,
@@ -177,7 +181,18 @@ WOLFSSH_API int   wolfSSH_SCP_to(WOLFSSH* ssh, const char* src,
 /* As the receiving side, here and in wolfSSH_SCP_accept(), a warning record
  * from the peer does not stop the transfer: the entries after it are still
  * written, then the transfer fails with WS_FATAL_ERROR, as OpenSSH scp exits
- * non-zero. An error record fails it at once. */
+ * non-zero. An error record fails it at once. A directory record fails the
+ * transfer unless the scp command carries -r: the peer's for
+ * wolfSSH_SCP_accept(), and for wolfSSH_SCP_from() the one it sends or one
+ * given earlier to wolfSSH_SCP_connect(). In that earlier command only
+ * options after the scp word count, and one with no scp word as its own
+ * word (scp or .../scp) is taken to carry -r. Without -r, when src is a plain
+ * path (no glob, quote, variable or space), a file record named other than
+ * its last component fails the download; give an earlier command the same
+ * src. Without -r, a target that is not a directory takes every file
+ * record, as with OpenSSH; with -r, a root record that takes its name is the
+ * only record at the top. A peer's scp -d -t, which sends several files,
+ * fails at once when its target is not an existing directory. */
 WOLFSSH_API int   wolfSSH_SCP_from(WOLFSSH* ssh, const char* src,
         const char* dst);
 /* Server side. Drives an SCP transfer on a channel whose "exec scp ..."
