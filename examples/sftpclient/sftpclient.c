@@ -1451,6 +1451,7 @@ static int doCmds(func_args* args)
                 XSNPRINTF(tmpStr, WOLFSSH_MAX_FILENAME, "size in bytes, file name\n");
                 if (SFTP_FPUTS(args, tmpStr) < 0) {
                     err_msg("fputs error");
+                    wolfSSH_SFTPNAME_list_free(current);
                     return -1;
                 }
             }
@@ -1463,16 +1464,19 @@ static int doCmds(func_args* args)
                        (long long)(((long long)tmp->atrb.sz[1] << 32) | tmp->atrb.sz[0]));
                     if (SFTP_FPUTS(args, tmpStr) < 0) {
                         err_msg("fputs error");
+                        wolfSSH_SFTPNAME_list_free(current);
                         return -1;
                     }
                 }
 
                 if (SFTP_FPUTS(args, tmp->fName) < 0) {
                     err_msg("fputs error");
+                    wolfSSH_SFTPNAME_list_free(current);
                     return -1;
                 }
                 if (SFTP_FPUTS(args, "\n") < 0) {
                     err_msg("fputs error");
+                    wolfSSH_SFTPNAME_list_free(current);
                     return -1;
                 }
                 tmp = tmp->next;
