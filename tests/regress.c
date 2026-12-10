@@ -22945,7 +22945,7 @@ static void RunFirstPacketFollowsCase(const FirstPacketFollowsCase* tc)
 {
     WOLFSSH_CTX* ctx;
     WOLFSSH* ssh;
-    byte payload[512];
+    byte payload[768];
     word32 payloadSz;
     word32 idx = 0;
 
@@ -23180,7 +23180,7 @@ static void TestKexInitReservedNonZeroRejected(void)
 {
     WOLFSSH_CTX* ctx;
     WOLFSSH* ssh;
-    byte payload[512];
+    byte payload[768];
     word32 payloadSz;
     word32 idx = 0;
 
@@ -23225,7 +23225,7 @@ static int RunKexInitWithError(int staleError, int reply)
     WOLFSSH* ssh;
     MemIo io;
     byte keyBuf[2048];
-    byte payload[512];
+    byte payload[768];
     byte out[2048];
     word32 keySz;
     word32 payloadSz;
@@ -23733,7 +23733,7 @@ static void TestKexInitLanguageLengthOverflow(void)
 {
     WOLFSSH_CTX* ctx;
     WOLFSSH* ssh;
-    byte payload[512];
+    byte payload[768];
     word32 payloadSz;
     word32 idx = 0;
     word32 off;
@@ -24923,7 +24923,7 @@ static void TestDoKexInitRejectsWhenPeerIsKeying(void)
 {
     WOLFSSH_CTX* ctx;
     WOLFSSH* ssh;
-    byte payload[512];
+    byte payload[768];
     word32 payloadSz;
     word32 idx = 0;
 
