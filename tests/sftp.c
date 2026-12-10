@@ -55,8 +55,8 @@ typedef struct {
     SftpTestCheck check; /* validates output from THIS cmd, or NULL */
 } SftpTestCmd;
 
-/* Test buffer */
-static char inBuf[1024] = {0};
+/* Output of the last command. lls in keys/ lists about 1.9 KB. */
+static char inBuf[4096] = {0};
 
 /* check that pwd output ends in /a */
 static int checkPwdInA(void)
@@ -535,8 +535,14 @@ static int commandCb(const char* in, char* out, int outSz)
     int ret = 0;
 
     if (in) {
-        /* print out */
-        WSTRNCAT(inBuf, in, sizeof(inBuf));
+        /* a dropped tail would let the negative ls checks pass */
+        if (WSTRNCAT(inBuf, in, sizeof(inBuf)) == NULL) {
+            fprintf(stderr, "Output of \"%s\" (index %d) overflows the "
+                "%d-byte capture buffer\n",
+                (commandIdx > 0) ? cmds[commandIdx - 1].cmd : "",
+                commandIdx - 1, (int)sizeof(inBuf));
+            exit(1);
+        }
     }
 
     /* get command input */
