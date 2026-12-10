@@ -167,8 +167,8 @@
 #define WOLFSSH_TEST_PREAD_PWRITE
 #endif
 
-/* The SFTP put regression drives a client session over a scratch file, so it
- * needs mkstemp() and a mounted filesystem. */
+/* The SFTP client tests that move a scratch file need mkstemp() and a
+ * mounted filesystem. The reply-replay tests need neither. */
 #if defined(WOLFSSH_SFTP) && !defined(NO_WOLFSSH_CLIENT) && \
     !defined(NO_FILESYSTEM) && !defined(USE_WINDOWS_API) && \
     !defined(WOLFSSL_NUCLEUS) && !defined(WOLFSSH_ZEPHYR) && \
@@ -27755,7 +27755,6 @@ static int test_SftpClientRecvInitVersion(void)
 }
 
 
-#ifdef WOLFSSH_TEST_SFTP_PUT
 /* Builds an SFTP reply in "out": the 9 byte header carrying the request id
  * where a VERSION message carries the version, then payloadSz trailing bytes
  * for the caller to fill. Returns the size written, or 0 if it does not fit. */
@@ -27767,6 +27766,7 @@ static word32 SftpBuildReply(byte* out, word32 outSz, byte type, word32 reqId,
 }
 
 
+#ifdef WOLFSSH_TEST_SFTP_PUT
 /* This bare session sends unencrypted SSH CHANNEL_DATA packets. Count
  * CLOSE requests carrying the one-byte handle returned by the fixture. */
 static int SftpPutCountClose(WOLFSSH* ssh, void* buf, word32 sz, void* ctx)
@@ -27964,6 +27964,7 @@ static int test_SftpClientPutWriteStatusFail(void)
 
     return 0;
 }
+#endif /* WOLFSSH_TEST_SFTP_PUT */
 
 /* Stage a complete STATUS reply on the existing in-memory client channel. */
 static int SftpGetStatus(WOLFSSH* ssh, word32 id, word32 status)
@@ -27980,6 +27981,7 @@ static int SftpGetStatus(WOLFSSH* ssh, word32 id, word32 status)
 }
 
 
+#ifdef WOLFSSH_TEST_SFTP_PUT
 enum SftpGetCleanupMode {
     GET_LOCAL_OPEN_FAIL,
     GET_READ_FAIL,
@@ -28141,6 +28143,7 @@ static int test_SftpGetCleanup(void)
     }
     return 0;
 }
+#endif /* WOLFSSH_TEST_SFTP_PUT */
 
 
 /* Stage a HANDLE reply carrying the one byte handle "h". */
@@ -28157,6 +28160,32 @@ static int SftpPutHandle(WOLFSSH* ssh, word32 id)
 }
 
 
+/* Stage a NAME reply carrying one entry, "name", with no attributes. */
+static int SftpPutName(WOLFSSH* ssh, word32 id, const char* name)
+{
+    byte reply[WOLFSSH_SFTP_HEADER + UINT32_SZ * 4 + 16];
+    word32 nameSz = (word32)WSTRLEN(name);
+    word32 idx = WOLFSSH_SFTP_HEADER;
+    word32 sz;
+
+    sz = SftpBuildReply(reply, sizeof(reply), WOLFSSH_FTP_NAME, id,
+            UINT32_SZ * 4 + nameSz);
+    if (sz == 0)
+        return -1;
+    PutU32BE(reply + idx, 1);
+    idx += UINT32_SZ;
+    PutU32BE(reply + idx, nameSz);
+    idx += UINT32_SZ;
+    WMEMCPY(reply + idx, name, nameSz);
+    idx += nameSz;
+    PutU32BE(reply + idx, 0);
+    idx += UINT32_SZ;
+    PutU32BE(reply + idx, 0);
+    return wolfSSH_TestChannelPutData(ssh->channelList, reply, sz);
+}
+
+
+#ifdef WOLFSSH_TEST_SFTP_PUT
 /* An interrupted GET holds its local file open. Freeing the session must
  * close it. */
 static int test_SftpGetFreeClosesLocal(void)
@@ -28270,6 +28299,7 @@ done:
     unlink(path);
     return result;
 }
+#endif /* WOLFSSH_TEST_SFTP_PUT */
 
 
 /* STAT must fail on an ATTRS reply whose flags promise more than it holds. */
@@ -28363,7 +28393,228 @@ static int test_SftpRmdirStatus(void)
 }
 
 
+/* Stage a NAME reply with "count" entries and no entry data: with a count of
+ * 1 the entry is truncated, with 0 the NAME is empty. */
+static int SftpPutBareName(WOLFSSH* ssh, word32 id, word32 count)
+{
+    byte reply[WOLFSSH_SFTP_HEADER + UINT32_SZ];
+    word32 sz;
+
+    sz = SftpBuildReply(reply, sizeof(reply), WOLFSSH_FTP_NAME, id,
+            UINT32_SZ);
+    if (sz == 0)
+        return -1;
+    PutU32BE(reply + WOLFSSH_SFTP_HEADER, count);
+    return wolfSSH_TestChannelPutData(ssh->channelList, reply, sz);
+}
+
+
+/* in place of a status, the last READDIR gets a NAME */
+#define SFTP_LS_BAD_NAME   0xFFFFFFFFU
+#define SFTP_LS_EMPTY_NAME 0xFFFFFFFEU
+
+typedef struct SftpLsCase {
+    word32 open;    /* OPENDIR reply: OK for a handle, else that status */
+    int entries;    /* READDIRs answered with one name each */
+    word32 end;     /* reply to the READDIR after those */
+    word32 close;   /* CLOSE status */
+    int closeLate;  /* CLOSE reply arrives only after LS has returned once */
+    int expErr;
+} SftpLsCase;
+
+/* LS returns the whole listing, ended by SSH_FX_EOF or an empty NAME, or NULL
+ * with an error set: no partial list, and no failure that reads as an empty
+ * directory. */
+static int SftpLsStatusCase(const SftpLsCase* c)
+{
+    WOLFSSH_CTX* ctx = NULL;
+    WOLFSSH* ssh = NULL;
+    WS_SFTPNAME* name = NULL;
+    word32 id;
+    int ret;
+    int result = 0;
+
+    ret = SftpClientNewSession(&ctx, &ssh);
+    if (ret != 0) {
+        result = ret;
+        goto done;
+    }
+    ssh->sftpState = SFTP_DONE;
+    ssh->channelList->peerWindowSz = 65536;
+    ssh->channelList->peerMaxPacketSz = 32768;
+    id = ssh->reqId;
+    if (SftpPutName(ssh, id++, "/d") != 0) {
+        result = -1269;
+        goto done;
+    }
+    if (c->open != WOLFSSH_FTP_OK) {
+        if (SftpGetStatus(ssh, id, c->open) != 0)
+            result = -1269;
+    }
+    else if (SftpPutHandle(ssh, id++) != 0 ||
+            (c->entries > 0 && SftpPutName(ssh, id++, "entry") != 0) ||
+            (c->end == SFTP_LS_BAD_NAME ? SftpPutBareName(ssh, id++, 1) :
+             c->end == SFTP_LS_EMPTY_NAME ? SftpPutBareName(ssh, id++, 0) :
+             SftpGetStatus(ssh, id++, c->end)) != 0 ||
+            (!c->closeLate && SftpGetStatus(ssh, id, c->close) != 0)) {
+        result = -1269;
+    }
+    if (result != 0)
+        goto done;
+
+    name = wolfSSH_SFTP_LS(ssh, (char*)"d");
+    if (c->closeLate) {
+        if (name != NULL || wolfSSH_get_error(ssh) != WS_WANT_READ ||
+                ssh->lsState == NULL) {
+            result = -1273;
+            goto done;
+        }
+        if (SftpGetStatus(ssh, id, c->close) != 0) {
+            result = -1269;
+            goto done;
+        }
+        name = wolfSSH_SFTP_LS(ssh, (char*)"d");
+    }
+    if (wolfSSH_get_error(ssh) != c->expErr || ssh->lsState != NULL)
+        result = -1270;
+    else if (c->expErr != WS_SUCCESS || c->entries == 0) {
+        if (name != NULL)
+            result = -1271;
+    }
+    else if (name == NULL || name->next != NULL ||
+            WSTRCMP(name->fName, "entry") != 0)
+        result = -1272;
+
+done:
+    wolfSSH_SFTPNAME_list_free(name);
+    wolfSSH_free(ssh);
+    wolfSSH_CTX_free(ctx);
+    return result;
+}
+
+
+static int test_SftpLsStatus(void)
+{
+    static const SftpLsCase cases[] = {
+        { WOLFSSH_FTP_OK, 1, WOLFSSH_FTP_EOF, WOLFSSH_FTP_OK, 0, WS_SUCCESS },
+        { WOLFSSH_FTP_OK, 0, WOLFSSH_FTP_EOF, WOLFSSH_FTP_OK, 0, WS_SUCCESS },
+        { WOLFSSH_FTP_OK, 1, SFTP_LS_EMPTY_NAME, WOLFSSH_FTP_OK, 0,
+            WS_SUCCESS },
+        { WOLFSSH_FTP_OK, 1, WOLFSSH_FTP_FAILURE, WOLFSSH_FTP_OK, 0,
+            WS_SFTP_STATUS_NOT_OK },
+        { WOLFSSH_FTP_OK, 1, WOLFSSH_FTP_PERMISSION, WOLFSSH_FTP_OK, 0,
+            WS_SFTP_STATUS_NOT_OK },
+        { WOLFSSH_FTP_OK, 0, WOLFSSH_FTP_FAILURE, WOLFSSH_FTP_OK, 0,
+            WS_SFTP_STATUS_NOT_OK },
+        /* STATUS(OK) carries no names and is not an EOF */
+        { WOLFSSH_FTP_OK, 1, WOLFSSH_FTP_OK, WOLFSSH_FTP_OK, 0,
+            WS_SFTP_STATUS_NOT_OK },
+        { WOLFSSH_FTP_OK, 1, SFTP_LS_BAD_NAME, WOLFSSH_FTP_OK, 0,
+            WS_BUFFER_E },
+        /* the READDIR error outlasts a CLOSE that waits, or fails */
+        { WOLFSSH_FTP_OK, 1, WOLFSSH_FTP_FAILURE, WOLFSSH_FTP_OK, 1,
+            WS_SFTP_STATUS_NOT_OK },
+        { WOLFSSH_FTP_OK, 1, WOLFSSH_FTP_FAILURE, WOLFSSH_FTP_FAILURE, 0,
+            WS_SFTP_STATUS_NOT_OK },
+        /* failures outside READDIR */
+        { WOLFSSH_FTP_PERMISSION, 0, 0, 0, 0, WS_SFTP_STATUS_NOT_OK },
+        { WOLFSSH_FTP_OK, 1, WOLFSSH_FTP_EOF, WOLFSSH_FTP_FAILURE, 0,
+            WS_FATAL_ERROR },
+    };
+    word32 i;
+    int ret = 0;
+
+    for (i = 0; i < sizeof(cases) / sizeof(cases[0]) && ret == 0; i++) {
+        ret = SftpLsStatusCase(&cases[i]);
+        if (ret != 0)
+            printf("SftpLsStatus case %u: %d\n", i, ret);
+    }
+    return ret;
+}
+
+
 #ifdef WOLFSSH_TEST_CAPTURING_ALLOCATOR
+/* Fails the lsFailAt'th allocation after install, counting them all. */
+static int lsFailAt = 0;
+static int lsAllocs = 0;
+
+static void* LsFailMalloc(size_t size)
+{
+    if (++lsAllocs == lsFailAt)
+        return NULL;
+    return malloc(size);
+}
+
+
+/* Fail each allocation LS makes in turn. LS returns the whole two-entry
+ * listing, or NULL with an error set: never part of it, and never a NULL
+ * that reads as an empty directory. */
+static int test_SftpLsAllocFail(void)
+{
+    wolfSSL_Malloc_cb prevMf = NULL;
+    wolfSSL_Free_cb prevFf = NULL;
+    wolfSSL_Realloc_cb prevRf = NULL;
+    WOLFSSH_CTX* ctx = NULL;
+    WOLFSSH* ssh = NULL;
+    WS_SFTPNAME* name = NULL;
+    word32 id;
+    int failAt;
+    int err;
+    int done = 0;
+    int result = 0;
+
+    wolfSSL_GetAllocators(&prevMf, &prevFf, &prevRf);
+    for (failAt = 1; !done && result == 0 && failAt < 1000; failAt++) {
+        result = SftpClientNewSession(&ctx, &ssh);
+        if (result != 0)
+            break;
+        ssh->sftpState = SFTP_DONE;
+        ssh->channelList->peerWindowSz = 65536;
+        ssh->channelList->peerMaxPacketSz = 32768;
+        id = ssh->reqId;
+        if (SftpPutName(ssh, id, "/d") != 0 ||
+                SftpPutHandle(ssh, id + 1) != 0 ||
+                SftpPutName(ssh, id + 2, "entry") != 0 ||
+                SftpPutName(ssh, id + 3, "entry2") != 0 ||
+                SftpGetStatus(ssh, id + 4, WOLFSSH_FTP_EOF) != 0 ||
+                SftpGetStatus(ssh, id + 5, WOLFSSH_FTP_OK) != 0) {
+            result = -1274;
+        }
+        else {
+            lsAllocs = 0;
+            lsFailAt = failAt;
+            if (wolfSSL_SetAllocators(LsFailMalloc, prevFf, prevRf) != 0) {
+                result = -1274;
+            }
+            else {
+                name = wolfSSH_SFTP_LS(ssh, (char*)"d");
+                wolfSSL_SetAllocators(prevMf, prevFf, prevRf);
+                done = lsAllocs < failAt;
+                err = wolfSSH_get_error(ssh);
+                if (name == NULL) {
+                    if (done || err == WS_SUCCESS)
+                        result = -1275;
+                }
+                else if (err != WS_SUCCESS || name->next == NULL ||
+                        name->next->next != NULL)
+                    result = -1276;
+                if (result != 0)
+                    printf("SftpLsAllocFail at %d: %d\n", failAt, result);
+            }
+        }
+        wolfSSH_SFTPNAME_list_free(name);
+        name = NULL;
+        wolfSSH_free(ssh);
+        wolfSSH_CTX_free(ctx);
+        ssh = NULL;
+        ctx = NULL;
+    }
+    if (result == 0 && !done)
+        result = -1277;
+    return result;
+}
+
+
 /* Guard allocator. Each block carries its size in a header; a freed block is
  * poisoned and held, so a later write to it is seen by GuardIntact(), and the
  * count of live blocks shows a leak. */
@@ -28533,31 +28784,6 @@ done:
 }
 
 
-/* Stage a NAME reply carrying one entry, "name", with no attributes. */
-static int SftpPutName(WOLFSSH* ssh, word32 id, const char* name)
-{
-    byte reply[WOLFSSH_SFTP_HEADER + UINT32_SZ * 4 + 16];
-    word32 nameSz = (word32)WSTRLEN(name);
-    word32 idx = WOLFSSH_SFTP_HEADER;
-    word32 sz;
-
-    sz = SftpBuildReply(reply, sizeof(reply), WOLFSSH_FTP_NAME, id,
-            UINT32_SZ * 4 + nameSz);
-    if (sz == 0)
-        return -1;
-    PutU32BE(reply + idx, 1);
-    idx += UINT32_SZ;
-    PutU32BE(reply + idx, nameSz);
-    idx += UINT32_SZ;
-    WMEMCPY(reply + idx, name, nameSz);
-    idx += nameSz;
-    PutU32BE(reply + idx, 0);
-    idx += UINT32_SZ;
-    PutU32BE(reply + idx, 0);
-    return wolfSSH_TestChannelPutData(ssh->channelList, reply, sz);
-}
-
-
 /* An interrupted LS holds the entries read so far. Freeing the session must
  * free them. */
 static int SftpLsFreeCase(void)
@@ -28623,6 +28849,7 @@ static int test_SftpClientStateTeardown(void)
 }
 #endif /* WOLFSSH_TEST_CAPTURING_ALLOCATOR */
 
+#ifdef WOLFSSH_TEST_SFTP_PUT
 /* Inject a real fread error by replacing the input descriptor with a
  * write-only descriptor. No access to the private PUT state is needed. */
 typedef struct SftpPutReadIo {
@@ -28807,6 +29034,7 @@ static int test_SftpPutReadError(void)
     }
     return 0;
 }
+#endif /* WOLFSSH_TEST_SFTP_PUT */
 
 enum SftpReplyIdOp {
     REPLY_ID_REMOVE,
@@ -29018,8 +29246,6 @@ static int test_SftpReplyId(void)
     }
     return 0;
 }
-
-#endif /* WOLFSSH_TEST_SFTP_PUT */
 
 /* Builds an SFTP DATA reply in "out": the 9 byte header carrying the request
  * id where a VERSION message carries the version, then the data string as the
@@ -31316,6 +31542,12 @@ int wolfSSH_UnitTest(int argc, char** argv)
             unitResult == 0 ? "SUCCESS" : "FAILED");
     testResult = testResult || unitResult;
 
+    unitResult = test_SftpClientPutWriteStatusFail();
+    printf("SftpClientPutWriteStatusFail: %s\n",
+            (unitResult == 0 ? "SUCCESS" : "FAILED"));
+    testResult = testResult || unitResult;
+#endif
+
     unitResult = test_SftpStatBadAttrs();
     printf("SftpStatBadAttrs: %s\n", unitResult == 0 ? "SUCCESS" : "FAILED");
     testResult = testResult || unitResult;
@@ -31324,22 +31556,24 @@ int wolfSSH_UnitTest(int argc, char** argv)
     printf("SftpRmdirStatus: %s\n", unitResult == 0 ? "SUCCESS" : "FAILED");
     testResult = testResult || unitResult;
 
+    unitResult = test_SftpLsStatus();
+    printf("SftpLsStatus: %s\n", unitResult == 0 ? "SUCCESS" : "FAILED");
+    testResult = testResult || unitResult;
+
 #ifdef WOLFSSH_TEST_CAPTURING_ALLOCATOR
+    unitResult = test_SftpLsAllocFail();
+    printf("SftpLsAllocFail: %s\n", unitResult == 0 ? "SUCCESS" : "FAILED");
+    testResult = testResult || unitResult;
+
     unitResult = test_SftpClientStateTeardown();
     printf("SftpClientStateTeardown: %s\n",
             unitResult == 0 ? "SUCCESS" : "FAILED");
     testResult = testResult || unitResult;
 #endif
 
-    unitResult = test_SftpClientPutWriteStatusFail();
-    printf("SftpClientPutWriteStatusFail: %s\n",
-            (unitResult == 0 ? "SUCCESS" : "FAILED"));
-    testResult = testResult || unitResult;
-
     unitResult = test_SftpReplyId();
     printf("SftpReplyId: %s\n", unitResult == 0 ? "SUCCESS" : "FAILED");
     testResult = testResult || unitResult;
-#endif
 
     unitResult = test_SftpSendReadPacketSplit();
     printf("SftpSendReadPacketSplit: %s\n",

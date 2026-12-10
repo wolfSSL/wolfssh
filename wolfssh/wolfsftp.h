@@ -301,6 +301,9 @@ WOLFSSH_API int wolfSSH_SFTP_MKDIR(WOLFSSH* ssh, char* dir,
 WOLFSSH_API int wolfSSH_SFTP_RMDIR(WOLFSSH* ssh, char* dir);
 WOLFSSH_API int wolfSSH_SFTP_Rename(WOLFSSH* ssh, const char* old,
         const char* nw);
+/* Returns the whole listing of dir. NULL with no error is an empty
+ * directory; NULL with an error set is a failure, including one partway
+ * through the listing, and no partial list is returned. */
 WOLFSSH_API WS_SFTPNAME* wolfSSH_SFTP_LS(WOLFSSH* ssh, char* dir);
 WOLFSSH_API int wolfSSH_SFTP_CHMOD(WOLFSSH* ssh, char* n, char* oct);
 

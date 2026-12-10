@@ -55,8 +55,8 @@ typedef struct {
     SftpTestCheck check; /* validates output from THIS cmd, or NULL */
 } SftpTestCmd;
 
-/* Test buffer */
-static char inBuf[1024] = {0};
+/* Output of the last command. lls in keys/ lists about 1.9 KB. */
+static char inBuf[4096] = {0};
 
 /* check that pwd output ends in /a */
 static int checkPwdInA(void)
@@ -82,6 +82,28 @@ static int checkPwdInA(void)
     }
     if (inBuf[len - 1] != 'a') {
         printf("unexpected pwd of %s, looking for 'a'\n", inBuf);
+        return -1;
+    }
+    return 0;
+}
+
+/* check that pwd output ends in /..dots: a name that only starts with two
+ * dots is a directory of its own, not a step up to the parent */
+static int checkPwdInDots(void)
+{
+    int i;
+    int len;
+
+    for (i = 0; i < (int)sizeof(inBuf); i++) {
+        if (inBuf[i] == '\n') {
+            inBuf[i] = '\0';
+            break;
+        }
+    }
+
+    len = (int)WSTRLEN(inBuf);
+    if (len < 7 || WSTRNCMP(inBuf + len - 7, "/..dots", 7) != 0) {
+        printf("unexpected pwd of %s, looking for /..dots\n", inBuf);
         return -1;
     }
     return 0;
@@ -164,6 +186,34 @@ static int checkLsHasCreatTab(void)
 static int checkLsHasNoMycreat(void)
 {
     return (WSTRNSTR(inBuf, "mycreat", sizeof(inBuf)) != NULL) ? 1 : 0;
+}
+
+/* each of these names holds another command's keyword; a dispatcher that
+ * matched the keyword inside the file name would run that command instead
+ * of the rm (getlog ran get, cdrom ran cd, tmkdir ran mkdir), leaving the
+ * file behind for this check to find */
+static int checkLsHasNoKeywordNames(void)
+{
+    static const char* names[] = { "getlog", "cdrom", "tmkdir" };
+    int i;
+
+    for (i = 0; i < (int)(sizeof(names) / sizeof(names[0])); i++) {
+        if (WSTRNSTR(inBuf, names[i], sizeof(inBuf)) != NULL) {
+            fprintf(stderr, "rm %s did not run: %s\n", names[i], inBuf);
+            return 1;
+        }
+    }
+    return 0;
+}
+
+/* a failed listing must say so, not look like an empty directory */
+static int checkLsError(void)
+{
+    if (WSTRNSTR(inBuf, "Error listing directory", sizeof(inBuf)) == NULL) {
+        fprintf(stderr, "ls: expected error not found in %s\n", inBuf);
+        return 1;
+    }
+    return 0;
 }
 
 static int checkCdNonexistent(void)
@@ -258,6 +308,19 @@ static int checkChmodDirectory(void)
 }
 #endif /* !USE_WINDOWS_API && !WOLFSSH_FATFS && !WOLFSSH_ZEPHYR */
 
+#if defined(NO_WOLFSSH_DIR) || defined(WOLFSSH_FATFS)
+/* a command compiled out of this build must say so rather than fall through
+ * to another command; lcd used to reach the remote cd and lls the remote ls */
+static int checkNotSupported(void)
+{
+    if (WSTRNSTR(inBuf, "is not supported", sizeof(inBuf)) == NULL) {
+        fprintf(stderr, "expected not-supported message in %s\n", inBuf);
+        return 1;
+    }
+    return 0;
+}
+#endif /* NO_WOLFSSH_DIR || WOLFSSH_FATFS */
+
 #if !defined(NO_WOLFSSH_DIR) && !defined(WOLFSSH_FATFS)
 static int checkLlsHasConfigureAc(void)
 {
@@ -271,6 +334,7 @@ static int checkLlsHasConfigureAc(void)
 }
 #endif /* !NO_WOLFSSH_DIR && !WOLFSSH_FATFS */
 
+#ifndef WOLFSSH_FATFS
 static int checkLcdNonexistent(void)
 {
     if (WSTRNSTR(inBuf, "Error changing local directory",
@@ -281,6 +345,7 @@ static int checkLcdNonexistent(void)
     }
     return 0;
 }
+#endif /* !WOLFSSH_FATFS */
 
 #if !defined(NO_WOLFSSH_DIR) && !defined(WOLFSSH_FATFS) \
     && !defined(WOLFSSH_ZEPHYR)
@@ -319,6 +384,7 @@ static const SftpTestCmd cmds[] = {
      * Zephyr, POSIX). Failures are silently ignored since
      * the files may not exist. */
     { "rm a/configure.ac", NULL },
+    { "rmdir a/crlf",   NULL },
     { "rmdir a",        NULL },
     { "rm test-get",           NULL },
     { "rm test-get-2",         NULL },
@@ -328,11 +394,28 @@ static const SftpTestCmd cmds[] = {
     { "rm test-creat-tab",     NULL },
     { "rm test-creat-mtab",    NULL },
     { "rm mycreat",            NULL },
+    { "rm getlog",             NULL },
+    { "rm cdrom",              NULL },
+    { "rm tmkdir",             NULL },
+    { "rmdir ..dots",          NULL },
+    { "rmdir lsgone",          NULL },
+    { "rm test-outfail",       NULL },
 
     /* --- test sequence starts here --- */
     { "mkdir a",        NULL },
     { "cd a",           NULL },
     { "pwd",            checkPwdInA },
+    { "ls",             checkLsEmpty },
+    /* a CR ending a bare keyword, as from a CRLF script */
+    { "pwd\r",          checkPwdInA },
+    { "ls\r",           checkLsEmpty },
+    /* a CR ending an argument is not part of the path: each name made or
+     * removed with a CR must match the same name given without one */
+    { "mkdir crlf\r",   NULL },
+    { "rmdir crlf",     NULL },
+    { "ls",             checkLsEmpty },
+    { "mkdir crlf",     NULL },
+    { "rmdir crlf\r",   NULL },
     { "ls",             checkLsEmpty },
 #ifdef WOLFSSH_ZEPHYR
     { "put " CONFIG_WOLFSSH_SFTP_DEFAULT_DIR "/configure.ac", NULL },
@@ -376,6 +459,26 @@ static const SftpTestCmd cmds[] = {
     { "creat 0644 mycreat", NULL },
     { "rm mycreat",     NULL },
     { "ls",             checkLsHasNoMycreat },
+    /* every other keyword is anchored the same way */
+    { "creat 0644 getlog", NULL },
+    { "creat 0644 cdrom",  NULL },
+    { "creat 0644 tmkdir", NULL },
+    { "rm getlog",      NULL },
+    { "rm cdrom",       NULL },
+    { "rm tmkdir",      NULL },
+    { "ls",             checkLsHasNoKeywordNames },
+    { "mkdir ..dots",   NULL },
+    { "cd ..dots",      NULL },
+    { "pwd",            checkPwdInDots },
+    { "ls",             checkLsEmpty },
+    { "cd ..",          NULL },
+    { "rmdir ..dots",   NULL },
+    /* listing a working directory removed from under the client fails */
+    { "mkdir lsgone",   NULL },
+    { "cd lsgone",      NULL },
+    { "rmdir ../lsgone", NULL },
+    { "ls",             checkLsError },
+    { "cd ..",          NULL },
     /* leading whitespace and a tab separator both reach the creat handler;
      * a parse failure would skip creation silently (rm ignores a missing
      * file), so check each with ls before removing */
@@ -394,8 +497,14 @@ static const SftpTestCmd cmds[] = {
     { "cd /nonexistent_path_xyz", checkCdNonexistent },
 #if !defined(NO_WOLFSSH_DIR) && !defined(WOLFSSH_FATFS)
     { "lls",            checkLlsHasConfigureAc },
+#else
+    { "lls",            checkNotSupported },
 #endif
+#ifndef WOLFSSH_FATFS
     { "lcd /nonexistent_path_xyz", checkLcdNonexistent },
+#else
+    { "lcd /nonexistent_path_xyz", checkNotSupported },
+#endif
 #if !defined(NO_WOLFSSH_DIR) && !defined(WOLFSSH_FATFS) \
     && !defined(WOLFSSH_ZEPHYR)
     /* lcd into a subdirectory, verify with lls, then return.
@@ -427,8 +536,14 @@ static int commandCb(const char* in, char* out, int outSz)
     int ret = 0;
 
     if (in) {
-        /* print out */
-        WSTRNCAT(inBuf, in, sizeof(inBuf));
+        /* a dropped tail would let the negative ls checks pass */
+        if (WSTRNCAT(inBuf, in, sizeof(inBuf)) == NULL) {
+            fprintf(stderr, "Output of \"%s\" (index %d) overflows the "
+                "%d-byte capture buffer\n",
+                (commandIdx > 0) ? cmds[commandIdx - 1].cmd : "",
+                commandIdx - 1, (int)sizeof(inBuf));
+            exit(1);
+        }
     }
 
     /* get command input */
@@ -459,14 +574,13 @@ static int commandCb(const char* in, char* out, int outSz)
 }
 
 
-/* test SFTP commands, if flag is set to 1 then use non blocking
- * return 0 on success */
-int wolfSSH_SftpTest(int flag)
+/* run one client session against a fresh server; returns the client's
+ * return code */
+static int sftpRunSession(int flag, WS_CallbackSftpCommand cb)
 {
     func_args ser;
     func_args cli;
     tcp_ready ready;
-    int ret = 0;
     int argsCount;
 
     /* The server thread holds ser.argv, so the client cannot share it. */
@@ -475,27 +589,11 @@ int wolfSSH_SftpTest(int flag)
 #ifndef USE_WINDOWS_API
     char  portNumber[8];
 #endif
-#if !defined(USE_WINDOWS_API) && !defined(WOLFSSH_FATFS) && \
-    !defined(WOLFSSH_ZEPHYR)
-    mode_t callerUmask;
-#endif
 
     THREAD_TYPE serThread;
 
-    wolfSSH_Init();
-
     WMEMSET(&ser, 0, sizeof(func_args));
     WMEMSET(&cli, 0, sizeof(func_args));
-    commandIdx = 0;
-
-    wolfSSH_Debugging_ON();
-
-#if !defined(USE_WINDOWS_API) && !defined(WOLFSSH_FATFS) && \
-    !defined(WOLFSSH_ZEPHYR)
-    /* Fix the umask before spawning threads so the file and directory
-     * modes the checks expect do not depend on the caller's umask. */
-    callerUmask = umask(SFTP_TEST_UMASK);
-#endif
 
     argsCount = 0;
     argsServer[argsCount++] = ".";
@@ -535,7 +633,7 @@ int wolfSSH_SftpTest(int flag)
     cli.argv    = (char**)argsClient;
     cli.argc    = argsCount;
     cli.signal  = &ready;
-    cli.sftp_cb = commandCb;
+    cli.sftp_cb = cb;
     sftpclient_test(&cli);
 
 #ifdef WOLFSSH_ZEPHYR
@@ -544,15 +642,153 @@ int wolfSSH_SftpTest(int flag)
 #endif
 
     ThreadJoin(serThread);
-    wolfSSH_Cleanup();
     FreeTcpReady(&ready);
+
+    return cli.return_code;
+}
+
+
+#ifndef WOLFSSH_ZEPHYR
+/* Each client command whose output can fail on an allocated path, with one
+ * of those outputs made to fail, as when stdout is closed or full. The
+ * client must return an error and free what it allocated; a leak shows
+ * under LeakSanitizer. Relative paths make the client allocate a full one.
+ * Skipped on Zephyr, whose local files live under the default directory;
+ * the client's error paths are the same code everywhere. */
+typedef struct {
+    const char* cmd;
+    int idx;            /* which output of cmd fails, from 0; -1 for none */
+    const char* expect; /* text the failed output contains */
+} SftpOutFail;
+
+#define OUTFAIL_FILE    "test-outfail"
+#define OUTFAIL_MISSING "test-outfail-missing"
+
+static const SftpOutFail outFails[] = {
+    { "creat 0644 " OUTFAIL_MISSING "/f", 0, "Unable to create file" },
+    { "mkdir " OUTFAIL_MISSING "/d",      0, "Error writing directory" },
+    { "get configure.ac " OUTFAIL_FILE,   0, "fetching" },
+    { "get configure.ac " OUTFAIL_FILE,   1, "\n" },
+    { "get keys " OUTFAIL_FILE,           1, "Not a regular file" },
+    { "get keys " OUTFAIL_FILE,           2, "Error getting file" },
+    { "put configure.ac " OUTFAIL_FILE,   0, "pushing" },
+    { "put configure.ac " OUTFAIL_FILE,   1, "\n" },
+#ifndef USE_WINDOWS_API
+    /* a Windows PUT does not check the local file type */
+    { "put keys " OUTFAIL_FILE,           1, "Not a regular file" },
+#endif
+    { "put " OUTFAIL_MISSING " " OUTFAIL_FILE, 1, "Error pushing file" },
+    { "cd " OUTFAIL_MISSING,              0, "Error changing directory" },
+    { "chmod 600 " OUTFAIL_MISSING,       0, "Unable to change permissions" },
+    { "chmod 600 " OUTFAIL_MISSING,       1, OUTFAIL_MISSING },
+    { "chmod 600 " OUTFAIL_MISSING,       2, "\n" },
+    { "rmdir " OUTFAIL_MISSING,           0, "Error writing directory" },
+    { "rm " OUTFAIL_MISSING,              0, "Error writing directory" },
+    { "rename " OUTFAIL_MISSING " " OUTFAIL_FILE, 0, "Error with rename" },
+    { "ls -s",                            0, "size in bytes" },
+    { "ls -s",                            1, ", " },
+    { "ls -s",                            2, "" }, /* any file name */
+    { "ls -s",                            3, "\n" },
+    { "rm " OUTFAIL_FILE,                 -1, NULL },
+};
+static const SftpOutFail* outFail = NULL;
+static int outFailSeen; /* outputs since cmd was sent, -1 before */
+static int outFailHit;
+
+
+static int outFailCb(const char* in, char* out, int outSz)
+{
+    if (in != NULL) {
+        if (outFailSeen >= 0 && outFailSeen++ == outFail->idx) {
+            if (WSTRSTR(in, outFail->expect) == NULL) {
+                fprintf(stderr, "\"%s\": output %d is \"%s\", expected "
+                    "\"%s\"\n", outFail->cmd, outFail->idx, in,
+                    outFail->expect);
+                exit(1);
+            }
+            outFailHit = 1;
+            return -1;
+        }
+    }
+
+    if (out != NULL) {
+        const char* cmd = (outFailSeen < 0) ? outFail->cmd : "exit";
+        int sz = (int)WSTRLEN(cmd);
+
+        if (outSz < sz) {
+            return -1;
+        }
+        WMEMCPY(out, cmd, sz);
+        if (outFailSeen < 0) {
+            outFailSeen = 0;
+        }
+    }
+    return 0;
+}
+
+
+static void sftpOutFailTest(void)
+{
+    word32 i;
+    int rc;
+
+    for (i = 0; i < sizeof(outFails) / sizeof(outFails[0]); i++) {
+        outFail = &outFails[i];
+        outFailSeen = -1;
+        outFailHit = 0;
+
+        rc = sftpRunSession(0, outFailCb);
+        if (outFail->idx >= 0 && (!outFailHit || rc == 0)) {
+            fprintf(stderr, "\"%s\": output %d %s\n", outFail->cmd,
+                outFail->idx, outFailHit ? "failed but the client returned "
+                "success" : "never came");
+            exit(1);
+        }
+    }
+    outFail = NULL;
+}
+#endif /* !WOLFSSH_ZEPHYR */
+
+
+/* test SFTP commands, if flag is set to 1 then use non blocking
+ * return 0 on success */
+int wolfSSH_SftpTest(int flag)
+{
+#if !defined(USE_WINDOWS_API) && !defined(WOLFSSH_FATFS) && \
+    !defined(WOLFSSH_ZEPHYR)
+    mode_t callerUmask;
+#endif
+
+    wolfSSH_Init();
+
+    commandIdx = 0;
+
+    wolfSSH_Debugging_ON();
+
+#if !defined(USE_WINDOWS_API) && !defined(WOLFSSH_FATFS) && \
+    !defined(WOLFSSH_ZEPHYR)
+    /* Fix the umask before spawning threads so the file and directory
+     * modes the checks expect do not depend on the caller's umask. */
+    callerUmask = umask(SFTP_TEST_UMASK);
+#endif
+
+    (void)sftpRunSession(flag, commandCb);
+
+#ifndef WOLFSSH_ZEPHYR
+    /* output handling does not depend on the I/O mode; run it once */
+    if (!flag) {
+        sftpOutFailTest();
+    }
+#endif
+
+    wolfSSH_Cleanup();
 
 #if !defined(USE_WINDOWS_API) && !defined(WOLFSSH_FATFS) && \
     !defined(WOLFSSH_ZEPHYR)
     umask(callerUmask);
 #endif
 
-    return ret;
+    return 0;
 }
 #endif /* WOLFSSH_SFTP */
 
