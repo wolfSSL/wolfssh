@@ -810,12 +810,13 @@ enum NameIdType {
 /* The KeyAgree*_server paths do not bound-check KEX_F_SIZE at runtime, so
  * assert here that an override still holds every enabled algorithm's f. DH GEX
  * needs no assert: SelectKexDhGexGroup caps itself at (KEX_F_SIZE - 1) * 8
- * bits. A DH-disabled build writes no DH f and its ECDH points fit the 257-byte
- * default, so the DH floor is guarded on WOLFSSH_NO_DH. */
-#ifndef WOLFSSH_NO_DH
-    #if KEX_F_SIZE < (256 + 1)
-        #error "KEX_F_SIZE too small for DH group 14 (2048-bit p needs 257 bytes)"
-    #endif
+ * bits. ECDH exports its point into f with a length check. */
+#if !defined(WOLFSSH_NO_DH_GROUP1_SHA1) && KEX_F_SIZE < (128 + 1)
+    #error "KEX_F_SIZE too small for DH group 1 (1024-bit p needs 129 bytes)"
+#endif
+#if (!defined(WOLFSSH_NO_DH_GROUP14_SHA1) || \
+     !defined(WOLFSSH_NO_DH_GROUP14_SHA256)) && KEX_F_SIZE < (256 + 1)
+    #error "KEX_F_SIZE too small for DH group 14 (2048-bit p needs 257 bytes)"
 #endif
 #if !defined(WOLFSSH_NO_NISTP384_MLKEM1024_SHA384) && KEX_F_SIZE < 1700
     #error "KEX_F_SIZE too small for the ML-KEM-1024 ciphertext"
