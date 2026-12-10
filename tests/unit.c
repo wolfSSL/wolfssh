@@ -23482,6 +23482,14 @@ out:
 #endif /* WOLFSSH_TEST_CAPTURING_ALLOCATOR */
 
 #ifndef WOLFSSH_NO_DH
+/* GEX alone has no fixed prime for these tests to load from kexId. */
+#if !defined(WOLFSSH_NO_DH_GROUP1_SHA1) || \
+    !defined(WOLFSSH_NO_DH_GROUP14_SHA1) || \
+    !defined(WOLFSSH_NO_DH_GROUP14_SHA256) || \
+    !defined(WOLFSSH_NO_DH_GROUP16_SHA512)
+    #define UNIT_DH_FIXED_GROUP
+#endif
+
 /* Verify KeyAgreeDh_client zeroes the ephemeral DH private key
  * ssh->handshake->x before returning. The WS_FORCEZERO is unconditional in
  * the function (runs even if wc_DhAgree fails), so the test does not need
@@ -23544,6 +23552,7 @@ cleanup:
     return result;
 }
 
+#ifdef UNIT_DH_FIXED_GROUP
 /* Verify KeyAgreeDh_server rejects a degenerate peer DH public key.
  * The peer public 'e' is read from ssh->handshake->e; a value of 1 sits at
  * the low end of RFC 4253 section 8's permitted [1, p-1] range, but it is a
@@ -23662,8 +23671,11 @@ out:
         wolfSSH_CTX_free(ctx);
     return result;
 }
+#endif /* UNIT_DH_FIXED_GROUP */
 
-#if defined(WOLFSSH_SMALL_STACK) && defined(WOLFSSH_TEST_CAPTURING_ALLOCATOR)
+#if defined(WOLFSSH_SMALL_STACK) && \
+    defined(WOLFSSH_TEST_CAPTURING_ALLOCATOR) && \
+    defined(UNIT_DH_FIXED_GROUP)
 /* Size-tracked, poisoning capture allocator. AllocHeader stores the
  * user-requested size in front of each allocation so tests can filter
  * captured buffers by size after the API under test has freed them.
@@ -23863,8 +23875,10 @@ out:
         wolfSSH_CTX_free(ctx);
     return result;
 }
-#endif /* WOLFSSH_SMALL_STACK && WOLFSSH_TEST_CAPTURING_ALLOCATOR */
+#endif /* WOLFSSH_SMALL_STACK && WOLFSSH_TEST_CAPTURING_ALLOCATOR &&
+        * UNIT_DH_FIXED_GROUP */
 
+#ifdef UNIT_DH_FIXED_GROUP
 /* Verify KeyAgreeDh_server rejects an out-of-range peer public value.
  * The server hook loads the SSH prime group from kexId itself, so feeding
  * ssh->handshake->e a value of 0 or 1 (outside [2, p-2]) must make
@@ -23927,6 +23941,7 @@ cleanup:
     wolfSSH_CTX_free(ctx);
     return result;
 }
+#endif /* UNIT_DH_FIXED_GROUP */
 
 #ifdef HAVE_FFDHE_2048
 /* Verify KeyAgreeDh_client rejects an out-of-range peer public value.
@@ -23989,6 +24004,7 @@ cleanup:
 }
 #endif /* HAVE_FFDHE_2048 */
 
+#ifdef UNIT_DH_FIXED_GROUP
 /* Verify both DH key agreement sides reject a peer public value encoded
  * as a negative mpint (RFC 4251 section 5). 0x80 is 128 read unsigned,
  * inside [2, p-2], so only the sign check can reject it; 0x00 0x80 is
@@ -24093,6 +24109,7 @@ cleanup:
         wolfSSH_CTX_free(ctx);
     return result;
 }
+#endif /* UNIT_DH_FIXED_GROUP */
 #endif /* !WOLFSSH_NO_DH */
 
 #if !defined(WOLFSSH_NO_ECDH) && !defined(WOLFSSH_NO_ECDH_SHA2_NISTP256)
@@ -31465,6 +31482,7 @@ int wolfSSH_UnitTest(int argc, char** argv)
             (unitResult == 0 ? "SUCCESS" : "FAILED"));
     testResult = testResult || unitResult;
 
+#ifdef UNIT_DH_FIXED_GROUP
     unitResult = test_KeyAgreeDh_server_rejectsBadPeerPublic();
     printf("KeyAgreeDh_server_rejectsBadPeerPublic: %s\n",
             (unitResult == 0 ? "SUCCESS" : "FAILED"));
@@ -31486,6 +31504,7 @@ int wolfSSH_UnitTest(int argc, char** argv)
     printf("KeyAgreeDh_server_rejectsOutOfRangePeer: %s\n",
             (unitResult == 0 ? "SUCCESS" : "FAILED"));
     testResult = testResult || unitResult;
+#endif /* UNIT_DH_FIXED_GROUP */
 
 #ifdef HAVE_FFDHE_2048
     unitResult = test_KeyAgreeDh_client_rejectsOutOfRangePeer();
@@ -31494,10 +31513,12 @@ int wolfSSH_UnitTest(int argc, char** argv)
     testResult = testResult || unitResult;
 #endif
 
+#ifdef UNIT_DH_FIXED_GROUP
     unitResult = test_KeyAgreeDh_rejectsNegativePeer();
     printf("KeyAgreeDh_rejectsNegativePeer: %s (result=%d)\n",
             (unitResult == 0 ? "SUCCESS" : "FAILED"), unitResult);
     testResult = testResult || unitResult;
+#endif /* UNIT_DH_FIXED_GROUP */
 #endif /* !WOLFSSH_NO_DH */
 
 #if !defined(WOLFSSH_NO_ECDH) && !defined(WOLFSSH_NO_ECDH_SHA2_NISTP256)
