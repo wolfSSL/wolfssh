@@ -2249,6 +2249,8 @@ static int SHELL_Subsystem(WOLFSSHD_CONNECTION* conn, WOLFSSH* ssh,
     int processCreated = 0;
     size_t sz = 0;
     WCHAR h[MAX_PATH];
+    WCHAR* env = NULL;
+    DWORD createFlags = DETACHED_PROCESS;
     char* forcedCmd;
     WOLFSSH_CHANNEL* shellChannel;
 
@@ -2405,8 +2407,18 @@ static int SHELL_Subsystem(WOLFSSHD_CONNECTION* conn, WOLFSSH* ssh,
         si.dwFlags    = STARTF_USESTDHANDLES;
         si.lpDesktop  = NULL;
 
+        /* Without a block the session inherits the service's environment.
+         * The profile is loaded by now, which the block needs. */
+        if (wolfSSHD_GetUserEnvironment(conn->auth, &env) == WS_SUCCESS) {
+            createFlags |= CREATE_UNICODE_ENVIRONMENT;
+        }
+        else {
+            wolfSSH_Log(WS_LOG_ERROR, "[SSHD] Session for %s keeps the "
+                "service's environment", wolfSSH_GetUsername(ssh));
+        }
+
         if (CreateProcessAsUserW(wolfSSHD_GetAuthToken(conn->auth), NULL, conCmdPtr,
-            NULL, NULL, TRUE, DETACHED_PROCESS, NULL, h,
+            NULL, NULL, TRUE, createFlags, env, h,
             &si, &processInfo) != TRUE) {
             wolfSSH_Log(WS_LOG_ERROR,
                 "[SSHD] Issue creating process, Windows error %d", GetLastError());
@@ -2743,6 +2755,9 @@ cleanup:
     if (cmd != NULL) {
         WS_FORCEZERO(cmd, (word32)(sizeof(wchar_t) * cmdSz));
         WFREE(cmd, NULL, DYNTYPE_SSHD);
+    }
+    if (env != NULL) {
+        WFREE(env, NULL, DYNTYPE_SSHD);
     }
     WS_FORCEZERO(channelBuffer, sizeof channelBuffer);
     WS_FORCEZERO(shellBuffer, sizeof shellBuffer);

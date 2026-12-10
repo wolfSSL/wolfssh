@@ -2272,6 +2272,216 @@ int wolfSSHD_GetHomeDirectory(WOLFSSHD_AUTH* auth, WOLFSSH* ssh, WCHAR* out, int
 }
 
 
+/* longest value Windows allows an environment variable, in characters */
+#define WOLFSSHD_ENV_VALUE_MAX 32767
+
+/* Reads a Path value the way a logon does: a REG_EXPAND_SZ value is
+ * expanded for the user, a REG_SZ value is kept as written. A missing value
+ * reads as an empty string. */
+static int _RegReadPath(HKEY root, LPCWSTR subKey, HANDLE token, WCHAR** out)
+{
+    const DWORD flags = RRF_RT_REG_SZ | RRF_RT_REG_EXPAND_SZ | RRF_NOEXPAND;
+    DWORD type = REG_SZ;
+    DWORD sz = 0;
+    LSTATUS rc;
+    WCHAR* str;
+    WCHAR* expanded;
+
+    *out = NULL;
+    rc = RegGetValueW(root, subKey, L"Path", flags, NULL, NULL, &sz);
+    if (rc == ERROR_FILE_NOT_FOUND) {
+        sz = 0;
+    }
+    else if (rc != ERROR_SUCCESS) {
+        return WS_FATAL_ERROR;
+    }
+
+    /* one spare character, so the terminator below always fits */
+    str = (WCHAR*)WMALLOC(sz + sizeof(WCHAR), NULL, DYNTYPE_SSHD);
+    if (str == NULL) {
+        return WS_MEMORY_E;
+    }
+    str[0] = L'\0';
+
+    if (sz > 0) {
+        rc = RegGetValueW(root, subKey, L"Path", flags, &type, str, &sz);
+        if (rc != ERROR_SUCCESS) {
+            WFREE(str, NULL, DYNTYPE_SSHD);
+            return WS_FATAL_ERROR;
+        }
+        str[sz / sizeof(WCHAR)] = L'\0';
+    }
+
+    if (type == REG_EXPAND_SZ) {
+        expanded = (WCHAR*)WMALLOC((WOLFSSHD_ENV_VALUE_MAX + 1)
+            * sizeof(WCHAR), NULL, DYNTYPE_SSHD);
+        if (expanded == NULL) {
+            WFREE(str, NULL, DYNTYPE_SSHD);
+            return WS_MEMORY_E;
+        }
+        if (ExpandEnvironmentStringsForUserW(token, str, expanded,
+                WOLFSSHD_ENV_VALUE_MAX + 1) != TRUE) {
+            WFREE(expanded, NULL, DYNTYPE_SSHD);
+            WFREE(str, NULL, DYNTYPE_SSHD);
+            return WS_FATAL_ERROR;
+        }
+        WFREE(str, NULL, DYNTYPE_SSHD);
+        str = expanded;
+    }
+
+    *out = str;
+    return WS_SUCCESS;
+}
+
+
+/* The PATH a fresh logon gives the user: the machine Path followed by the
+ * user's own. NULL on any failure. */
+static WCHAR* _GetLogonPath(WOLFSSHD_AUTH* auth)
+{
+    HANDLE token = wolfSSHD_GetAuthToken(auth);
+    WCHAR* machine = NULL;
+    WCHAR* user = NULL;
+    WCHAR* path = NULL;
+    size_t pathSz;
+    int ret;
+
+    if (auth->profile == NULL) {
+        return NULL;
+    }
+
+    ret = _RegReadPath(HKEY_LOCAL_MACHINE,
+        L"SYSTEM\\CurrentControlSet\\Control\\Session Manager\\Environment",
+        token, &machine);
+    if (ret == WS_SUCCESS) {
+        /* the profile handle is the root of the user's hive */
+        ret = _RegReadPath((HKEY)auth->profile, L"Environment", token, &user);
+    }
+
+    if (ret == WS_SUCCESS) {
+        pathSz = wcslen(machine) + wcslen(user) + 2; /* ';' and NUL */
+        path = (WCHAR*)WMALLOC(pathSz * sizeof(WCHAR), NULL, DYNTYPE_SSHD);
+        if (path != NULL) {
+            wcscpy_s(path, pathSz, machine);
+            if (machine[0] != L'\0' && user[0] != L'\0') {
+                wcscat_s(path, pathSz, L";");
+            }
+            wcscat_s(path, pathSz, user);
+        }
+    }
+
+    if (machine != NULL) {
+        WFREE(machine, NULL, DYNTYPE_SSHD);
+    }
+    if (user != NULL) {
+        WFREE(user, NULL, DYNTYPE_SSHD);
+    }
+    return path;
+}
+
+
+/* Copies an environment block, with its Path entry set to path. A NULL path
+ * copies the block as it is. */
+static int _CopyEnvBlock(const WCHAR* block, const WCHAR* path, WCHAR** out)
+{
+    static const WCHAR pathName[] = L"Path=";
+    const size_t pathNameSz = (sizeof(pathName) / sizeof(WCHAR)) - 1;
+    const WCHAR* entry;
+    const WCHAR* old = NULL;
+    size_t oldSz = 0;
+    size_t blockSz;
+    size_t headSz;
+    size_t tailSz;
+    size_t valueSz = 0;
+    WCHAR* env;
+    WCHAR* w;
+
+    for (entry = block; *entry != L'\0'; entry += wcslen(entry) + 1) {
+        if (old == NULL && _wcsnicmp(entry, pathName, pathNameSz) == 0) {
+            old = entry;
+            oldSz = wcslen(entry) + 1;
+        }
+    }
+    /* every entry, without the NUL that closes the block */
+    blockSz = (size_t)(entry - block);
+
+    if (path == NULL) {
+        old = NULL;
+        oldSz = 0;
+    }
+    else {
+        valueSz = wcslen(path) + 1;
+    }
+
+    /* the new entry takes the old one's place, or goes last */
+    headSz = (old != NULL) ? (size_t)(old - block) : blockSz;
+    tailSz = blockSz - headSz - oldSz;
+
+    env = (WCHAR*)WMALLOC((blockSz - oldSz + (path != NULL ? pathNameSz : 0)
+        + valueSz + 1) * sizeof(WCHAR), NULL, DYNTYPE_SSHD);
+    if (env == NULL) {
+        return WS_MEMORY_E;
+    }
+
+    w = env;
+    WMEMCPY(w, block, headSz * sizeof(WCHAR));
+    w += headSz;
+    if (path != NULL) {
+        /* keep the old entry's spelling of the name, PATH or Path */
+        WMEMCPY(w, (old != NULL) ? old : pathName, pathNameSz * sizeof(WCHAR));
+        w += pathNameSz;
+        WMEMCPY(w, path, valueSz * sizeof(WCHAR));
+        w += valueSz;
+    }
+    WMEMCPY(w, block + headSz + oldSz, tailSz * sizeof(WCHAR));
+    w += tailSz;
+    *w = L'\0';
+
+    *out = env;
+    return WS_SUCCESS;
+}
+
+
+int wolfSSHD_GetUserEnvironment(WOLFSSHD_AUTH* auth, WCHAR** out)
+{
+    LPVOID block = NULL;
+    WCHAR* path;
+    int ret;
+
+    if (auth == NULL || out == NULL) {
+        return WS_BAD_ARGUMENT;
+    }
+    *out = NULL;
+
+    /* Inheriting, as Win32-OpenSSH does, brings in the variables only the
+     * running system sets, such as the (Arm) ProgramFiles names, so the
+     * registry values that refer to them expand. */
+    if (CreateEnvironmentBlock(&block, wolfSSHD_GetAuthToken(auth), TRUE)
+            != TRUE) {
+        wolfSSH_Log(WS_LOG_ERROR,
+            "[SSHD] Error %lu building the user's environment",
+            (unsigned long)GetLastError());
+        return WS_FATAL_ERROR;
+    }
+
+    /* Inheriting also carries the service account's PATH entries over, so
+     * the PATH is built again from the registry. */
+    path = _GetLogonPath(auth);
+    if (path == NULL) {
+        wolfSSH_Log(WS_LOG_ERROR,
+            "[SSHD] Could not rebuild the user's PATH, keeping the inherited "
+            "one");
+    }
+
+    ret = _CopyEnvBlock((const WCHAR*)block, path, out);
+
+    if (path != NULL) {
+        WFREE(path, NULL, DYNTYPE_SSHD);
+    }
+    DestroyEnvironmentBlock(block);
+    return ret;
+}
+
+
 /* Returns the users token from LogonUserW call */
 HANDLE wolfSSHD_GetAuthToken(const WOLFSSHD_AUTH* auth)
 {

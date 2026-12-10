@@ -220,6 +220,24 @@ jobs:
         Set-Content -Path "$src\nested\gamma.txt" -Value "gamma contents"
         icacls $src /grant "testuser:(OI)(CI)F" /T /q
 
+    # The exec environment test below looks for this entry in the session's
+    # PATH. reg.exe runs as testuser, so it writes testuser's own hive.
+    - name: Give testuser a PATH entry of its own
+      if: matrix.test_type == 'basic'
+      shell: pwsh
+      run: |
+        $sec = ConvertTo-SecureString $env:TESTUSER_PASSWORD -AsPlainText -Force
+        $cred = New-Object System.Management.Automation.PSCredential("testuser", $sec)
+        # No cmd.exe in between, so %USERPROFILE% reaches the registry as is.
+        $proc = Start-Process -FilePath "reg.exe" -ArgumentList @(
+            "add", "HKCU\Environment", "/v", "Path", "/t", "REG_EXPAND_SZ",
+            "/d", "%USERPROFILE%\wolfssh-path-test", "/f") `
+          -Credential $cred -WorkingDirectory "C:\" -Wait -PassThru
+        if ($proc.ExitCode -ne 0) {
+          Write-Host "ERROR: reg add as testuser exited $($proc.ExitCode)"
+          exit 1
+        }
+
     # No home directory, no ACL grant and no ProfileList entry, which is what a
     # user that has never logged on to the machine looks like.
     - name: Create Windows user testuser with no profile
@@ -415,7 +433,7 @@ jobs:
         }
 
         $proc = Start-Process -FilePath $env:CLIENT_PATH `
-          -ArgumentList "-Y", "-u", "testuser", "-P", $env:TESTUSER_PASSWORD, "-h", "localhost", "-p", "${{env.TEST_PORT}}", "-c", "whoami" `
+          -ArgumentList "-Y", "-u", "testuser", "-P", $env:TESTUSER_PASSWORD, "-h", "localhost", "-p", "${{env.TEST_PORT}}", "-c", "whoami&&set" `
           -RedirectStandardInput "exec_stdin.txt" `
           -RedirectStandardOutput "exec_out.txt" `
           -RedirectStandardError "exec_err.txt" `
@@ -430,10 +448,45 @@ jobs:
           Write-Host "ERROR: exec session failed with exit $($proc.ExitCode)"
           exit 1
         }
-        if ((Get-Content exec_out.txt -Raw) -notmatch "testuser") {
-          Write-Host "ERROR: exec output does not name testuser"
+        # whoami reads the token, set the environment.
+        $lines = @(Get-Content exec_out.txt)
+        if (-not ($lines | Where-Object { $_ -match '\\testuser$' })) {
+          Write-Host "ERROR: whoami does not name testuser"
           exit 1
         }
+
+        # The environment is built from a hive this session just created.
+        # The hive has no PATH entry of testuser's own, so only the machine
+        # entries are checked.
+        $vars = @{}
+        foreach ($line in $lines) {
+          $eq = $line.IndexOf('=')
+          if ($eq -gt 0) { $vars[$line.Substring(0, $eq)] = $line.Substring($eq + 1) }
+        }
+        $failed = $false
+        $pathLines = @($lines | Where-Object { $_ -match '^Path=' })
+        if ($pathLines.Count -ne 1) {
+          Write-Host "ERROR: $($pathLines.Count) Path lines"
+          $failed = $true
+        }
+        if ($vars['USERNAME'] -ne 'testuser') {
+          Write-Host "ERROR: USERNAME is '$($vars['USERNAME'])'"
+          $failed = $true
+        }
+        if ($vars['USERPROFILE'] -ne 'C:\Users\testuser') {
+          Write-Host "ERROR: USERPROFILE is '$($vars['USERPROFILE'])'"
+          $failed = $true
+        }
+        $entries = @($vars['Path'] -split ';')
+        if ($entries -notcontains "$env:SystemRoot\system32") {
+          Write-Host "ERROR: PATH is missing the machine entries"
+          $failed = $true
+        }
+        if ($vars['Path'] -match 'systemprofile') {
+          Write-Host "ERROR: PATH carries the service account's entries"
+          $failed = $true
+        }
+        if ($failed) { exit 1 }
 
         # NTUSER.DAT only exists if a real profile was built for the user.
         if (-not (Test-Path "C:\Users\testuser\NTUSER.DAT")) {
@@ -675,6 +728,73 @@ jobs:
           exit 1
         }
         Write-Host "Recursive SCP test passed"
+
+    # The session's environment has to be the user's, not the LocalSystem
+    # service's that wolfsshd runs with.
+    - name: Test exec session environment
+      if: matrix.test_type == 'basic'
+      working-directory: ${{ github.workspace }}\wolfssh
+      shell: pwsh
+      timeout-minutes: 2
+      run: |
+        if (-not $env:CLIENT_PATH) {
+          Write-Host "ERROR: client.exe not found"
+          exit 1
+        }
+        "" | Out-File -FilePath env_stdin.txt -Encoding ASCII
+
+        $proc = Start-Process -FilePath $env:CLIENT_PATH `
+          -ArgumentList "-Y", "-u", "testuser", "-P", $env:TESTUSER_PASSWORD, "-h", "localhost", "-p", "${{env.TEST_PORT}}", "-c", "set" `
+          -RedirectStandardInput "env_stdin.txt" `
+          -RedirectStandardOutput "env_out.txt" `
+          -RedirectStandardError "env_err.txt" `
+          -Wait -NoNewWindow -PassThru
+
+        Write-Host "=== exec output ==="
+        if (Test-Path env_out.txt) { Get-Content env_out.txt }
+        Write-Host "=== exec error ==="
+        if (Test-Path env_err.txt) { Get-Content env_err.txt }
+
+        if ($proc.ExitCode -ne 0) {
+          Write-Host "ERROR: exec session failed with exit $($proc.ExitCode)"
+          exit 1
+        }
+
+        $vars = @{}
+        foreach ($line in Get-Content env_out.txt) {
+          $eq = $line.IndexOf('=')
+          if ($eq -gt 0) { $vars[$line.Substring(0, $eq)] = $line.Substring($eq + 1) }
+        }
+        $failed = $false
+        # $vars ignores case, so a PATH beside a Path would not show there.
+        $pathLines = @(Get-Content env_out.txt | Where-Object { $_ -match '^Path=' })
+        if ($pathLines.Count -ne 1) {
+          Write-Host "ERROR: $($pathLines.Count) Path lines"
+          $failed = $true
+        }
+        if ($vars['USERNAME'] -ne 'testuser') {
+          Write-Host "ERROR: USERNAME is '$($vars['USERNAME'])'"
+          $failed = $true
+        }
+        if ($vars['USERPROFILE'] -ne 'C:\Users\testuser') {
+          Write-Host "ERROR: USERPROFILE is '$($vars['USERPROFILE'])'"
+          $failed = $true
+        }
+        $entries = @($vars['Path'] -split ';')
+        if ($entries -notcontains 'C:\Users\testuser\wolfssh-path-test') {
+          Write-Host "ERROR: PATH is missing testuser's own entry"
+          $failed = $true
+        }
+        if ($entries -notcontains "$env:SystemRoot\system32") {
+          Write-Host "ERROR: PATH is missing the machine entries"
+          $failed = $true
+        }
+        if ($vars['Path'] -match 'systemprofile') {
+          Write-Host "ERROR: PATH carries the service account's entries"
+          $failed = $true
+        }
+        if ($failed) { exit 1 }
+        Write-Host "PASS: the exec session ran with testuser's environment"
 
     - name: Verify the SFTP session used and released testuser's profile
       if: matrix.test_type == 'no_profile'
