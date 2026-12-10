@@ -7514,9 +7514,7 @@ static int CreateMpint(byte* buf, word32* sz, byte* pad)
 }
 
 
-#if !defined(WOLFSSH_NO_DH_GROUP1_SHA1) || \
-    !defined(WOLFSSH_NO_DH_GROUP14_SHA1) || \
-    !defined(WOLFSSH_NO_DH_GEX_SHA256)
+#ifndef WOLFSSH_NO_DH
 static const byte dhGenerator[] = { 2 };
 static const word32 dhGeneratorSz = (word32)sizeof(dhGenerator);
 #endif
@@ -7582,7 +7580,10 @@ static const byte dhPrimeGroup14[] = {
     0x15, 0x72, 0x8E, 0x5A, 0x8A, 0xAC, 0xAA, 0x68,
     0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF
 };
+#if !defined(WOLFSSH_NO_DH_GROUP14_SHA1) || \
+    !defined(WOLFSSH_NO_DH_GROUP14_SHA256)
 static const word32 dhPrimeGroup14Sz = (word32)sizeof(dhPrimeGroup14);
+#endif
 #endif
 
 #ifndef WOLFSSH_NO_DH_GROUP16_SHA512
