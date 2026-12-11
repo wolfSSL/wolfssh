@@ -624,6 +624,7 @@ enum {
     ID_MLDSA65_ES256,
     ID_MLDSA87_ES384,
     ID_MLDSA44_ED25519,
+    ID_MLDSA44_ED25519_OPENSSH,
     ID_MLDSA65_ED25519,
     ID_MLDSA87_ED448,
 #endif
@@ -889,7 +890,8 @@ enum NameIdType {
     #define WOLFSSH_MAX_PVT_KEYS 16
 #endif
 #ifndef WOLFSSH_MAX_PUB_KEY_ALGO
-    #define WOLFSSH_MAX_PUB_KEY_ALGO (WOLFSSH_MAX_PVT_KEYS + 2)
+    /* An RSA key adds two names, an ML-DSA-44/Ed25519 key one. */
+    #define WOLFSSH_MAX_PUB_KEY_ALGO (WOLFSSH_MAX_PVT_KEYS + 3)
 #endif
 #ifndef WOLFSSH_KEY_QUANTITY_REQ
     #define WOLFSSH_KEY_QUANTITY_REQ 1

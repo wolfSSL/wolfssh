@@ -83,7 +83,7 @@ jobs:
           - name: single-composite-gate
             defines: -DWOLFSSH_NO_MLDSA44_ES256
             configure_flags: --enable-ossh-certs
-            expect: ssh-mldsa44-ed25519@openssh.com ssh-mldsa65-ed25519@wolfssl.com ssh-mldsa65-es256@wolfssl.com ssh-mldsa87-ed448@wolfssl.com ssh-mldsa87-es384@wolfssl.com
+            expect: ssh-mldsa44-ed25519 ssh-mldsa44-ed25519@openssh.com ssh-mldsa65-ed25519@wolfssl.com ssh-mldsa65-es256@wolfssl.com ssh-mldsa87-ed448@wolfssl.com ssh-mldsa87-es384@wolfssl.com
           # Every composite off while ML-DSA and the traditional halves stay
           # on; the six gates must follow.
           - name: composites-off
@@ -94,7 +94,7 @@ jobs:
           # translation unit, so no second wolfSSL build is needed.
           - name: no-ed448-sign
             defines: -DNO_ED448_SIGN
-            expect: ssh-mldsa44-ed25519@openssh.com ssh-mldsa44-es256@wolfssl.com ssh-mldsa65-ed25519@wolfssl.com ssh-mldsa65-es256@wolfssl.com ssh-mldsa87-es384@wolfssl.com
+            expect: ssh-mldsa44-ed25519 ssh-mldsa44-ed25519@openssh.com ssh-mldsa44-es256@wolfssl.com ssh-mldsa65-ed25519@wolfssl.com ssh-mldsa65-es256@wolfssl.com ssh-mldsa87-es384@wolfssl.com
           # Same for the widened WOLFSSH_NO_ED25519 gate. NO_ED25519_VERIFY
           # also suppresses WOLFSSL_ED25519_PERSISTENT_SHA, a member of
           # struct ed25519_key, so it is re-defined to keep the layout
@@ -109,17 +109,17 @@ jobs:
             expect: ssh-mldsa44-es256@wolfssl.com ssh-mldsa65-es256@wolfssl.com ssh-mldsa87-ed448@wolfssl.com ssh-mldsa87-es384@wolfssl.com
           - name: no-ed448-key-export
             defines: -DNO_ED448_KEY_EXPORT
-            expect: ssh-mldsa44-ed25519@openssh.com ssh-mldsa44-es256@wolfssl.com ssh-mldsa65-ed25519@wolfssl.com ssh-mldsa65-es256@wolfssl.com ssh-mldsa87-es384@wolfssl.com
+            expect: ssh-mldsa44-ed25519 ssh-mldsa44-ed25519@openssh.com ssh-mldsa44-es256@wolfssl.com ssh-mldsa65-ed25519@wolfssl.com ssh-mldsa65-es256@wolfssl.com ssh-mldsa87-es384@wolfssl.com
           # The last four conjuncts, so all eight the two derivations rest on
           # are covered. NO_ED448_VERIFY needs the same layout compensation
           # as no-ed25519-verify, since the wolfSSL build enables both
           # streams rather than leaving either to --enable-all.
           - name: no-ed448-verify
             defines: -DNO_ED448_VERIFY -DWOLFSSL_ED448_PERSISTENT_SHA
-            expect: ssh-mldsa44-ed25519@openssh.com ssh-mldsa44-es256@wolfssl.com ssh-mldsa65-ed25519@wolfssl.com ssh-mldsa65-es256@wolfssl.com ssh-mldsa87-es384@wolfssl.com
+            expect: ssh-mldsa44-ed25519 ssh-mldsa44-ed25519@openssh.com ssh-mldsa44-es256@wolfssl.com ssh-mldsa65-ed25519@wolfssl.com ssh-mldsa65-es256@wolfssl.com ssh-mldsa87-es384@wolfssl.com
           - name: no-ed448-key-import
             defines: -DNO_ED448_KEY_IMPORT
-            expect: ssh-mldsa44-ed25519@openssh.com ssh-mldsa44-es256@wolfssl.com ssh-mldsa65-ed25519@wolfssl.com ssh-mldsa65-es256@wolfssl.com ssh-mldsa87-es384@wolfssl.com
+            expect: ssh-mldsa44-ed25519 ssh-mldsa44-ed25519@openssh.com ssh-mldsa44-es256@wolfssl.com ssh-mldsa65-ed25519@wolfssl.com ssh-mldsa65-es256@wolfssl.com ssh-mldsa87-es384@wolfssl.com
           - name: no-ed25519-key-import
             defines: -DNO_ED25519_KEY_IMPORT
             expect: ssh-mldsa44-es256@wolfssl.com ssh-mldsa65-es256@wolfssl.com ssh-mldsa87-ed448@wolfssl.com ssh-mldsa87-es384@wolfssl.com

@@ -954,6 +954,7 @@ int GetOpenSshKey(WS_KeySignature *key,
                             case ID_MLDSA65_ES256:
                             case ID_MLDSA87_ES384:
                             case ID_MLDSA44_ED25519:
+                            case ID_MLDSA44_ED25519_OPENSSH:
                             case ID_MLDSA65_ED25519:
                             case ID_MLDSA87_ED448:
                                 ret = GetOpenSshKeyMlDsaComposite(
