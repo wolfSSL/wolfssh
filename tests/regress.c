@@ -537,6 +537,24 @@ static byte ReplyToPacket(ChannelOpenHarness* harness, byte* in,
             harness->io.outSz);
 }
 
+/* A reused peer channel id: PROTOCOL_ERROR disconnect, list unchanged. */
+static WS_MAYBE_UNUSED void AssertPeerChannelReuseRefused(
+        ChannelOpenHarness* harness, byte* in, word32 inSz)
+{
+    word32 listSz = harness->ssh->channelListSz;
+
+    RepointHarnessInput(harness, in, inSz);
+    AssertIntEQ(DoReceive(harness->ssh), WS_FATAL_ERROR);
+    AssertIntEQ(wolfSSH_get_error(harness->ssh), WS_INVALID_CHANID);
+    AssertIntEQ(harness->io.inOff, harness->io.inSz);
+    AssertIntEQ(harness->ssh->channelListSz, listSz);
+    AssertTrue(harness->io.outSz >= 10);
+    AssertIntEQ(ParseMsgId(harness->io.out, harness->io.outSz),
+            MSGID_DISCONNECT);
+    AssertIntEQ(ReadUint32(harness->io.out + 6),
+            WOLFSSH_DISCONNECT_PROTOCOL_ERROR);
+}
+
 /* F-16808 back-pressure, shared by the unknown-id and GLOBAL_REQUEST
  * tests. Once the library
  * stops reading at WOLFSSH_MAX_OUTPUT_BACKLOG queued bytes, the last packet
@@ -7876,6 +7894,36 @@ static void TestChannelOpenRespOnConfirmedChannelRefused(void)
     }
 }
 
+/* A confirmation reusing a held peer id is refused. An unconfirmed channel
+ * holds no id. */
+static void TestChannelOpenConfReusedPeerIdRefused(void)
+{
+    ChannelOpenHarness harness;
+    WOLFSSH_CHANNEL* first;
+    WOLFSSH_CHANNEL* second;
+    byte in[64];
+    word32 inSz;
+    int cbCtx = 0;
+
+    first = SeedOpenRespHarness(&harness, &cbCtx, WS_SUCCESS);
+    second = SeedUnconfirmedChannel(&harness);
+    AssertIntEQ(second->peerChannel, 0);
+
+    inSz = BuildChannelOpenConfPacket(first->channel, 0, 0x4000, 0x8000,
+            in, sizeof(in));
+    RepointHarnessInput(&harness, in, inSz);
+    AssertIntEQ(DoReceive(harness.ssh), WS_SUCCESS);
+    AssertIntEQ(openConfCbCalls, 1);
+
+    inSz = BuildChannelOpenConfPacket(second->channel, 0, 0x4000, 0x8000,
+            in, sizeof(in));
+    AssertPeerChannelReuseRefused(&harness, in, inSz);
+    AssertIntEQ(openConfCbCalls, 1);
+    AssertFalse(second->openConfirmed);
+
+    FreeChannelOpenHarness(&harness);
+}
+
 /* What the close callback saw, including whether the channel was still on
  * the list when it ran. */
 static int closeCbCalls;
@@ -10598,6 +10646,112 @@ static void TestChannelOpenPastCapSendsResourceShortage(void)
     FreeChannelOpenHarness(&harness);
 }
 
+/* An open reusing a held peer id, a session's included, is refused, even
+ * at the channel cap. A second session still answers OPEN_FAIL. */
+static void TestChannelOpenReusedPeerIdRefused(void)
+{
+    ChannelOpenHarness harness;
+    byte extra[128];
+    byte in[192];
+    word32 extraSz;
+    word32 inSz;
+    word32 listSz;
+    int sessionFirst;
+
+    extraSz = BuildDirectTcpipExtra("127.0.0.1", 8080, "127.0.0.1", 2222,
+            extra, sizeof(extra));
+
+    for (sessionFirst = 0; sessionFirst < 2; sessionFirst++) {
+        InitChannelOpenHarness(&harness, NULL, 0);
+        AssertIntEQ(wolfSSH_CTX_SetFwdCb(harness.ctx, AcceptFwdCb, NULL),
+                WS_SUCCESS);
+
+        if (sessionFirst)
+            inSz = BuildChannelOpenPacket("session", 0, 0x4000, 0x8000,
+                    NULL, 0, in, sizeof(in));
+        else
+            inSz = BuildChannelOpenPacket("direct-tcpip", 0, 0x4000, 0x8000,
+                    extra, extraSz, in, sizeof(in));
+        AssertIntEQ(ReplyToPacket(&harness, in, inSz),
+                MSGID_CHANNEL_OPEN_CONF);
+        listSz = 1;
+
+#if WOLFSSH_MAX_CHANNELS >= 2 /* opens a second channel */
+        inSz = BuildChannelOpenPacket("direct-tcpip", 1, 0x4000, 0x8000,
+                extra, extraSz, in, sizeof(in));
+        AssertIntEQ(ReplyToPacket(&harness, in, inSz),
+                MSGID_CHANNEL_OPEN_CONF);
+        listSz++;
+#endif
+
+        if (sessionFirst) {
+            inSz = BuildChannelOpenPacket("session", 2, 0x4000, 0x8000,
+                    NULL, 0, in, sizeof(in));
+            AssertIntEQ(ReplyToPacket(&harness, in, inSz),
+                    MSGID_CHANNEL_OPEN_FAIL);
+        }
+        AssertIntEQ(harness.ssh->channelListSz, listSz);
+
+        inSz = BuildChannelOpenPacket("direct-tcpip", 0, 0x4000, 0x8000,
+                extra, extraSz, in, sizeof(in));
+        AssertPeerChannelReuseRefused(&harness, in, inSz);
+
+        FreeChannelOpenHarness(&harness);
+    }
+}
+
+/* A peer id is held until the peer's CLOSE, whichever side closed first. */
+static void TestChannelOpenPeerIdReusableAfterClose(void)
+{
+    ChannelOpenHarness harness;
+    WOLFSSH_CHANNEL* channel;
+    byte extra[128];
+    byte open[192];
+    byte in[64];
+    word32 extraSz;
+    word32 openSz;
+    word32 inSz;
+
+    extraSz = BuildDirectTcpipExtra("127.0.0.1", 8080, "127.0.0.1", 2222,
+            extra, sizeof(extra));
+    openSz = BuildChannelOpenPacket("direct-tcpip", 0, 0x4000, 0x8000,
+            extra, extraSz, open, sizeof(open));
+
+    InitChannelOpenHarness(&harness, NULL, 0);
+    AssertIntEQ(wolfSSH_CTX_SetFwdCb(harness.ctx, AcceptFwdCb, NULL),
+            WS_SUCCESS);
+    AssertIntEQ(ReplyToPacket(&harness, open, openSz),
+            MSGID_CHANNEL_OPEN_CONF);
+
+    /* The peer closes first. */
+    inSz = BuildChannelClosePacket(harness.ssh->channelList->channel,
+            in, sizeof(in));
+    RepointHarnessInput(&harness, in, inSz);
+    AssertIntEQ(DoReceive(harness.ssh), WS_CHANNEL_CLOSED);
+    AssertIntEQ(harness.ssh->channelListSz, 0);
+    AssertIntEQ(ReplyToPacket(&harness, open, openSz),
+            MSGID_CHANNEL_OPEN_CONF);
+
+    /* We close first, and the peer answers. */
+    channel = harness.ssh->channelList;
+    AssertIntEQ(wolfSSH_ChannelExit(channel), WS_SUCCESS);
+    AssertTrue(channel->closeTxd);
+    inSz = BuildChannelClosePacket(channel->channel, in, sizeof(in));
+    RepointHarnessInput(&harness, in, inSz);
+    AssertIntEQ(DoReceive(harness.ssh), WS_CHANNEL_CLOSED);
+    AssertIntEQ(harness.ssh->channelListSz, 0);
+    AssertIntEQ(ReplyToPacket(&harness, open, openSz),
+            MSGID_CHANNEL_OPEN_CONF);
+
+    /* We close first, and the peer reopens before answering. */
+    channel = harness.ssh->channelList;
+    AssertIntEQ(wolfSSH_ChannelExit(channel), WS_SUCCESS);
+    AssertTrue(channel->closeTxd);
+    AssertPeerChannelReuseRefused(&harness, open, openSz);
+
+    FreeChannelOpenHarness(&harness);
+}
+
 /* Both a channelOpenCb and a fwdCb registered, open callback rejects. The
  * rejection has to stand: the forwarding hook must not run, and must not
  * overwrite the rejection with its own return. That clobber shipped in
@@ -12755,8 +12909,8 @@ static void FeedRequestFailure(ChannelOpenHarness* harness)
     AssertIntEQ(FeedOnePacket(harness, reply, replySz), WS_SUCCESS);
 }
 
-static word32 BuildForwardedTcpipOpen(const char* openAddr, word32 openPort,
-        byte* out, word32 outSz)
+static word32 BuildForwardedTcpipOpenId(const char* openAddr,
+        word32 openPort, word32 peerChannelId, byte* out, word32 outSz)
 {
     byte extra[128];
     word32 extraSz;
@@ -12764,8 +12918,14 @@ static word32 BuildForwardedTcpipOpen(const char* openAddr, word32 openPort,
     extraSz = BuildDirectTcpipExtra(openAddr, openPort, "10.0.0.5", 4321,
             extra, sizeof(extra));
 
-    return BuildChannelOpenPacket("forwarded-tcpip", 9, 0x4000, 0x8000,
-            extra, extraSz, out, outSz);
+    return BuildChannelOpenPacket("forwarded-tcpip", peerChannelId, 0x4000,
+            0x8000, extra, extraSz, out, outSz);
+}
+
+static word32 BuildForwardedTcpipOpen(const char* openAddr, word32 openPort,
+        byte* out, word32 outSz)
+{
+    return BuildForwardedTcpipOpenId(openAddr, openPort, 9, out, outSz);
 }
 
 /* A refused open asserts the channel list is empty, so within one harness
@@ -12792,7 +12952,9 @@ static void AssertForwardedOpenAccepted(ChannelOpenHarness* harness,
     word32 inSz;
     int ret;
 
-    inSz = BuildForwardedTcpipOpen(openAddr, openPort, in, sizeof(in));
+    /* Each live channel needs its own peer id. */
+    inSz = BuildForwardedTcpipOpenId(openAddr, openPort,
+            9 + harness->ssh->channelListSz, in, sizeof(in));
 
     ret = FeedOnePacket(harness, in, inSz);
     AssertIntEQ(ret, WS_SUCCESS);
@@ -12899,6 +13061,24 @@ static void TestForwardedTcpipWildcardBindMatchesAnyAddr(void)
     RunForwardedTcpipMatchTest("::0", 8080, "fe80::1", 8080, 1);
     RunForwardedTcpipMatchTest("0:0:0:0:0:0:0:0", 8080, "fe80::1", 8080, 1);
     RunForwardedTcpipMatchTest("::ffff:0.0.0.0", 8080, "192.168.1.7", 8080, 1);
+}
+
+/* Client role: a reused peer id is refused. */
+static void TestForwardedTcpipReusedPeerIdRefused(void)
+{
+    ChannelOpenHarness harness;
+    byte in[192];
+    word32 inSz;
+
+    InitFwdRemoteHarness(&harness);
+    AssertIntEQ(wolfSSH_FwdRemoteSetup(harness.ssh, "127.0.0.1", 8080, 0),
+            WS_SUCCESS);
+
+    AssertForwardedOpenAccepted(&harness, "127.0.0.1", 8080, 1);
+    inSz = BuildForwardedTcpipOpen("127.0.0.1", 8080, in, sizeof(in));
+    AssertPeerChannelReuseRefused(&harness, in, inSz);
+
+    FreeChannelOpenHarness(&harness);
 }
 
 static void TestForwardedTcpipCancelledSendsOpenFail(void)
@@ -26479,6 +26659,7 @@ int main(int argc, char** argv)
     TestChannelOpenConfCallbackRejects();
     TestChannelOpenFailCallbackRejects();
     TestChannelOpenRespOnConfirmedChannelRefused();
+    TestChannelOpenConfReusedPeerIdRefused();
     TestChannelCloseCallbackRuns();
     TestChannelCloseCallbackReturnIgnored();
     TestChannelReqExecCallbackRuns();
@@ -26530,6 +26711,8 @@ int main(int argc, char** argv)
     TestDirectTcpipRejectSendsOpenFail();
     TestDirectTcpipNoFwdCbSendsOpenFail();
     TestChannelOpenPastCapSendsResourceShortage();
+    TestChannelOpenReusedPeerIdRefused();
+    TestChannelOpenPeerIdReusableAfterClose();
     TestDirectTcpipOpenCbRejectBeatsFwdCb();
     TestDirectTcpipFwdCbRejectAfterOpenCbAccept();
     TestDirectTcpipFwdCbRejectsChannelId();
@@ -26628,6 +26811,7 @@ int main(int argc, char** argv)
     TestForwardedTcpipUnregisteredSendsOpenFail();
     TestForwardedTcpipWildcardBindMatchesAnyAddr();
     TestForwardedTcpipCancelledSendsOpenFail();
+    TestForwardedTcpipReusedPeerIdRefused();
     TestForwardedTcpipPortZeroMatchesBoundPort();
     TestForwardedTcpipRefusedForwardSendsOpenFail();
     TestForwardedTcpipNoForwardsRefusesOpen();

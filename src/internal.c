@@ -4635,6 +4635,24 @@ WOLFSSH_CHANNEL* ChannelFind(WOLFSSH* ssh, word32 channel, byte peer)
 }
 
 
+/* Sends that look up by peer channel id take the first match, so a live
+ * peer id must name one channel. Unconfirmed channels have no peer id. */
+static int PeerChannelInUse(WOLFSSH* ssh, word32 peerChannelId)
+{
+    WOLFSSH_CHANNEL* list = ssh->channelList;
+    word32 listSz = ssh->channelListSz;
+
+    while (list && listSz) {
+        if (list->openConfirmed && list->peerChannel == peerChannelId)
+            return 1;
+        list = list->next;
+        listSz--;
+    }
+
+    return 0;
+}
+
+
 int ChannelUpdatePeer(WOLFSSH_CHANNEL* channel, word32 peerChannelId,
                   word32 peerInitialWindowSz, word32 peerMaxPacketSz)
 {
@@ -13320,6 +13338,17 @@ static int DoChannelOpen(WOLFSSH* ssh,
     if (ret == WS_SUCCESS)
         ret = GetUint32(&peerMaxPacketSz, buf, len, &begin);
 
+    /* An OPEN_FAILURE would go to the channel already holding the id. */
+    if (ret == WS_SUCCESS && PeerChannelInUse(ssh, peerChannelId)) {
+        WLOG(WS_LOG_DEBUG, "DCO: peer channel %u already in use",
+                peerChannelId);
+        *idx = begin;
+        (void)SendDisconnect(ssh, WOLFSSH_DISCONNECT_PROTOCOL_ERROR);
+        ret = WS_INVALID_CHANID;
+        WLOG(WS_LOG_DEBUG, "Leaving DoChannelOpen(), ret = %d", ret);
+        return ret;
+    }
+
     if (ret == WS_SUCCESS && ssh->channelListSz >= WOLFSSH_MAX_CHANNELS) {
         /* Per peer open, so DEBUG. */
         WLOG(WS_LOG_DEBUG, "Rejecting channel open, %u channels open",
@@ -13611,6 +13640,13 @@ static int DoChannelOpenConf(WOLFSSH* ssh,
                 channelId);
         (void)SendDisconnect(ssh, WOLFSSH_DISCONNECT_PROTOCOL_ERROR);
         ret = WS_INVALID_STATE_E;
+    }
+
+    if (ret == WS_SUCCESS && PeerChannelInUse(ssh, peerChannelId)) {
+        WLOG(WS_LOG_DEBUG, "DCOC: peer channel %u already in use",
+                peerChannelId);
+        (void)SendDisconnect(ssh, WOLFSSH_DISCONNECT_PROTOCOL_ERROR);
+        ret = WS_INVALID_CHANID;
     }
 
     if (ret == WS_SUCCESS)
