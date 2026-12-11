@@ -2875,7 +2875,7 @@ static int DoPemKey(const byte* in, word32 inSz, byte** out,
 
 static int DoOpenSshKey(const byte* in, word32 inSz, byte** out,
         word32* outSz, const byte** outType, word32* outTypeSz,
-        void* heap)
+        const byte* pass, word32 passSz, void* heap)
 {
     int ret = WS_SUCCESS;
     byte* newKey = NULL;
@@ -2902,6 +2902,14 @@ static int DoOpenSshKey(const byte* in, word32 inSz, byte** out,
     if (ret != WS_SUCCESS) {
         WLOG(WS_LOG_DEBUG, "OpenSSH private key marker/decode failed.");
     }
+
+#ifdef WOLFSSH_PBKDF_BCRYPT
+    if (ret == WS_SUCCESS)
+        ret = DecryptOpenSshKey(newKey, &newKeySz, pass, passSz, heap);
+#else
+    WOLFSSH_UNUSED(pass);
+    WOLFSSH_UNUSED(passSz);
+#endif
 
     if (ret == WS_SUCCESS) {
         ret = IdentifyOpenSshKey(newKey, newKeySz, heap);
@@ -2933,9 +2941,9 @@ static int DoOpenSshKey(const byte* in, word32 inSz, byte** out,
    to a constant string. Format indicates the format of the key, currently
    either SSH format (a public key) or ASN.1 in DER or PEM format (a
    private key). */
-int wolfSSH_ReadKey_buffer_ex(const byte* in, word32 inSz, int format,
+static int DoReadKey(const byte* in, word32 inSz, int format,
         byte** out, word32* outSz, const byte** outType, word32* outTypeSz,
-        int isPrivate, void* heap)
+        int isPrivate, const byte* pass, word32 passSz, void* heap)
 {
     int ret = WS_SUCCESS;
 
@@ -2955,7 +2963,8 @@ int wolfSSH_ReadKey_buffer_ex(const byte* in, word32 inSz, int format,
             isPrivate, heap);
     }
     else if (format == WOLFSSH_FORMAT_OPENSSH) {
-        ret = DoOpenSshKey(in, inSz, out, outSz, outType, outTypeSz, heap);
+        ret = DoOpenSshKey(in, inSz, out, outSz, outType, outTypeSz,
+            pass, passSz, heap);
     }
     else {
         WLOG(WS_LOG_DEBUG, "Invalid key format");
@@ -2963,6 +2972,21 @@ int wolfSSH_ReadKey_buffer_ex(const byte* in, word32 inSz, int format,
     }
 
     return ret;
+}
+int wolfSSH_ReadKey_buffer_ex(const byte* in, word32 inSz, int format,
+        byte** out, word32* outSz, const byte** outType, word32* outTypeSz,
+        int isPrivate, void* heap)
+{
+    return DoReadKey(in, inSz, format, out, outSz, outType, outTypeSz,
+        isPrivate, NULL, 0, heap);
+}
+int wolfSSH_ReadKey_buffer_pass(const byte* in, word32 inSz, int format,
+        byte** out, word32* outSz, const byte** outType, word32* outTypeSz,
+        int isPrivate, const byte* passphrase, word32 passphraseSz,
+        void* heap)
+{
+    return DoReadKey(in, inSz, format, out, outSz, outType, outTypeSz,
+        isPrivate, passphrase, passphraseSz, heap);
 }
 int wolfSSH_ReadKey_buffer(const byte* in, word32 inSz, int format,
         byte** out, word32* outSz, const byte** outType, word32* outTypeSz,
@@ -3317,10 +3341,11 @@ static int KeyFileHasPrefix(const byte* in, word32 inSz, const char* prefix)
 
 /* Reads a key from the file name into a buffer. An SSH algorithm name marks
    an SSH format public key and "-----BEGIN " a PEM one, otherwise it is an
-   ASN.1 private key. The buffer goes to wolfSSH_ReadKey_buffer_ex(). */
-int wolfSSH_ReadKey_file(const char* name,
+   ASN.1 private key. */
+int wolfSSH_ReadKey_file_ex(const char* name,
         byte** out, word32* outSz, const byte** outType, word32* outTypeSz,
-        byte* isPrivate, void* heap)
+        byte* isPrivate, const byte* passphrase, word32 passphraseSz,
+        void* heap)
 {
     byte* in;
     word32 inSz;
@@ -3361,14 +3386,21 @@ int wolfSSH_ReadKey_file(const char* name,
             format = WOLFSSH_FORMAT_ASN1;
         }
 
-        ret = wolfSSH_ReadKey_buffer_ex(in, inSz, format,
-                out, outSz, outType, outTypeSz, *isPrivate, heap);
+        ret = DoReadKey(in, inSz, format, out, outSz, outType, outTypeSz,
+                *isPrivate, passphrase, passphraseSz, heap);
 
         WS_FORCEZERO(in, inSz);
         WFREE(in, heap, DYNTYPE_FILE);
     }
 
     return ret;
+}
+int wolfSSH_ReadKey_file(const char* name,
+        byte** out, word32* outSz, const byte** outType, word32* outTypeSz,
+        byte* isPrivate, void* heap)
+{
+    return wolfSSH_ReadKey_file_ex(name, out, outSz, outType, outTypeSz,
+        isPrivate, NULL, 0, heap);
 }
 
 

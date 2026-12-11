@@ -1857,7 +1857,8 @@ static word32 OsshTest_PutString(byte* out, const byte* s, word32 sSz)
 
 #if defined(WOLFSSH_TEST_INTERNAL) && !defined(WOLFSSH_NO_AES_CTR)
 /* GetOpenSshKey reads the cipher and KDF from a key's header. An
- * encrypted key or an unknown name is WS_UNIMPLEMENTED_E, a cipher and
+ * encrypted key needs a passphrase (WS_UNIMPLEMENTED_E without
+ * WOLFSSH_PBKDF_BCRYPT), an unknown name is WS_UNIMPLEMENTED_E, a cipher and
  * KDF that disagree on "none" are WS_KEY_FORMAT_E, and bcrypt needs a
  * salt and rounds and nothing more. Every case stops in the header, so
  * the blob ends after kdfoptions. */
@@ -1880,7 +1881,11 @@ static int test_OpenSshKeyKdfHeader(void)
         int expect;
     } cases[] = {
         { "aes256-ctr with bcrypt", "aes256-ctr", "bcrypt",
+        #ifdef WOLFSSH_PBKDF_BCRYPT
+          OPTS_SZ, WS_KEY_PASSPHRASE_E },
+        #else
           OPTS_SZ, WS_UNIMPLEMENTED_E },
+        #endif
         { "unknown cipher", "foo-ctr", "bcrypt",
           OPTS_SZ, WS_UNIMPLEMENTED_E },
         { "unknown kdf", "aes256-ctr", "scrypt",
@@ -1930,6 +1935,243 @@ static int test_OpenSshKeyKdfHeader(void)
     return result;
 }
 #endif /* WOLFSSH_TEST_INTERNAL && !WOLFSSH_NO_AES_CTR */
+
+
+#if defined(WOLFSSH_TEST_INTERNAL) && defined(WOLFSSH_PBKDF_BCRYPT) && \
+    !defined(WOLFSSH_NO_ED25519)
+/* Ed25519 keys from ssh-keygen -a 4, the encrypted ones with the
+ * passphrase "secret". */
+#ifndef WOLFSSH_NO_AES_CTR
+static const char osshEncCtrKey[] =
+    "-----BEGIN OPENSSH PRIVATE KEY-----\n"
+    "b3BlbnNzaC1rZXktdjEAAAAACmFlczI1Ni1jdHIAAAAGYmNyeXB0AAAAGAAAABBUHbFHc5\n"
+    "WVigFJ4BeiixFjAAAABAAAAAEAAAAzAAAAC3NzaC1lZDI1NTE5AAAAIAfMOKdZIDEOp24o\n"
+    "EeZpaaazQmkOQNG19I17cJgvHkPlAAAAkFQF480wKb6tZZZzQvqVALEyGxzVy3e7Wtx+Me\n"
+    "S08I5wx16CNX0TCb0Kt9caTiUjKBe5dUhWGapDXIENd1PcUlsTRk1v9zWmWxYZqBZVXr8D\n"
+    "Do9EOa3GPefYEJEIG5jNi0+iPK6sCxjBH0o7IxYQ7A24kN2u2+ZA7rA3C2i3tihW0P5wwU\n"
+    "nlUk6myAx43Gg4DA==\n"
+    "-----END OPENSSH PRIVATE KEY-----\n";
+static const char osshEncCtr128Key[] =
+    "-----BEGIN OPENSSH PRIVATE KEY-----\n"
+    "b3BlbnNzaC1rZXktdjEAAAAACmFlczEyOC1jdHIAAAAGYmNyeXB0AAAAGAAAABAbjwnUEH\n"
+    "z4PLmCMzb/QC8FAAAABAAAAAEAAAAzAAAAC3NzaC1lZDI1NTE5AAAAIEK3C4kCy9K0hlM0\n"
+    "vUgcOUKK30KL1lb3VFA28cTBDowqAAAAkBKw7pTsWXY5Vj5q2YEnbGG2dE0VkifN5ihpjb\n"
+    "1UGErdGwJBAM9lB5MkS1x+sCJ0MX5tJzkpKR8FIVpqQvyo+gKTxWeFuK4o18vAAZTKpQGT\n"
+    "6tf1gzz9N+qaErjKhAftLBjkDtDhu5GzlyLPpfSD8e6BCuhKUjmC351okdrt7RJWJ+1Jxt\n"
+    "sBIKFJzfzcfJfoag==\n"
+    "-----END OPENSSH PRIVATE KEY-----\n";
+#endif
+#ifndef WOLFSSH_NO_AES_CBC
+static const char osshEncCbcKey[] =
+    "-----BEGIN OPENSSH PRIVATE KEY-----\n"
+    "b3BlbnNzaC1rZXktdjEAAAAACmFlczI1Ni1jYmMAAAAGYmNyeXB0AAAAGAAAABA/mZ4b2Z\n"
+    "uC81itPNd17mpBAAAABAAAAAEAAAAzAAAAC3NzaC1lZDI1NTE5AAAAIDh2/OwyB5VNmDGq\n"
+    "qX28aYR3+hM2jp/w8oJy3fTG25GmAAAAkJUBvNhqpjN/n5HBikBd/Kdim5KjR1DLSE6zAJ\n"
+    "nIL9SQy5wWzqeiXBSGBNWEDPYuT3V/WqlOOk66B3qH5gac281umvt5ZfRJQ0R7krYN2i7h\n"
+    "lyL1DJxrUxwGajkgIQdpWHIC3copOUfyhhTXZ7aYK2IpkKA+kPD1QQuAW+WlCA7KYNTdRR\n"
+    "4uuaJShUOAlrZzkw==\n"
+    "-----END OPENSSH PRIVATE KEY-----\n";
+#endif
+#ifndef WOLFSSH_NO_AES_GCM
+static const char osshEncGcmKey[] =
+    "-----BEGIN OPENSSH PRIVATE KEY-----\n"
+    "b3BlbnNzaC1rZXktdjEAAAAAFmFlczI1Ni1nY21Ab3BlbnNzaC5jb20AAAAGYmNyeXB0AA\n"
+    "AAGAAAABDxifGx+uAbP20CDqyKNXUjAAAABAAAAAEAAAAzAAAAC3NzaC1lZDI1NTE5AAAA\n"
+    "IKxWkRi2PAtcAvFl3R52N+hjhMgtOqb69kgoKHTCjybSAAAAoNXZdc33xyim2gSzVovhwW\n"
+    "ZCho3u9x3s7lSWqNLDDi9eWcEChZ+m3dZb8V00DAuJzskDqkHdr+6282bbeCUP2BmuE42W\n"
+    "mkKMmxP6rwEWT+cKZZFl9wEU1hrMUvDMoVk9hT5XZp6vgF7T86jegGGS0XQUOL5hA6AxA+\n"
+    "bTZfzSVfA1X5F0y0JgDD5Dggpi2shNvqP/mny/BFsOIyUPRphG1gzUWwAV+HJK3q+IdBBN\n"
+    "zLhx\n"
+    "-----END OPENSSH PRIVATE KEY-----\n";
+#endif
+static const char osshEncChachaKey[] =
+    "-----BEGIN OPENSSH PRIVATE KEY-----\n"
+    "b3BlbnNzaC1rZXktdjEAAAAAHWNoYWNoYTIwLXBvbHkxMzA1QG9wZW5zc2guY29tAAAABm\n"
+    "JjcnlwdAAAABgAAAAQil7bP6dJ2K49h5TZ6mRrqAAAAAQAAAABAAAAMwAAAAtzc2gtZWQy\n"
+    "NTUxOQAAACAyZZEhbWqhCy7jFkoWy4EaJoWmRKv52GZkrQwwr/WibQAAAJipUqiuKmkA9j\n"
+    "Ips06C35rgFM3W5S4T9xuWzhhOwdXBI7hpEEmwMHZ/J3ZHj9BSEXyuEJI3UPKM48bkqnnm\n"
+    "ADqrNleKlva6cpef3R2zMpM7JlyBo9sOyreVTfOkS1RO2UNJnBaIe6ENL2fgapsuDJbF1b\n"
+    "BAi6GZlElckPUWxRLAPBRvy3W1CK3xzz1q/Snr/yRBSPXaujJsHif1EDUdADkzRlT6FTRv\n"
+    "Nx8=\n"
+    "-----END OPENSSH PRIVATE KEY-----\n";
+static const char osshPlainKey[] =
+    "-----BEGIN OPENSSH PRIVATE KEY-----\n"
+    "b3BlbnNzaC1rZXktdjEAAAAABG5vbmUAAAAEbm9uZQAAAAAAAAABAAAAMwAAAAtzc2gtZW\n"
+    "QyNTUxOQAAACAe2fduAlkeIaN4ZS4EAMXNBi8N0egN7ocAb3ZLTv2NVAAAAIhTULy7U1C8\n"
+    "uwAAAAtzc2gtZWQyNTUxOQAAACAe2fduAlkeIaN4ZS4EAMXNBi8N0egN7ocAb3ZLTv2NVA\n"
+    "AAAED/cSgWr20pxLesBxYSWl/m4MQ23DJ22hdbAcaLZkGDAR7Z924CWR4ho3hlLgQAxc0G\n"
+    "Lw3R6A3uhwBvdktO/Y1UAAAABXBsYWlu\n"
+    "-----END OPENSSH PRIVATE KEY-----\n";
+
+/* DecryptOpenSshKey() makes an encrypted key one GetOpenSshKey() reads,
+ * zeroing what the shorter key leaves behind. A missing or wrong
+ * passphrase, or a bad GCM tag, is WS_KEY_PASSPHRASE_E; an unsupported
+ * cipher is WS_UNIMPLEMENTED_E before a passphrase is needed. An
+ * unencrypted key comes back unchanged. */
+static int test_DecryptOpenSshKey(void)
+{
+    static const struct {
+        const char* name;
+        const char* pem;
+        const char* pass;
+        int badTag;
+        int expect;
+    } cases[] = {
+    #ifndef WOLFSSH_NO_AES_CTR
+        { "aes256-ctr", osshEncCtrKey, "secret", 0, WS_SUCCESS },
+        { "aes256-ctr, no passphrase", osshEncCtrKey, NULL, 0,
+          WS_KEY_PASSPHRASE_E },
+        { "aes256-ctr, wrong passphrase", osshEncCtrKey, "Secret", 0,
+          WS_KEY_PASSPHRASE_E },
+        { "aes128-ctr", osshEncCtr128Key, "secret", 0, WS_SUCCESS },
+    #endif
+    #ifndef WOLFSSH_NO_AES_CBC
+        { "aes256-cbc", osshEncCbcKey, "secret", 0, WS_SUCCESS },
+        { "aes256-cbc, wrong passphrase", osshEncCbcKey, "Secret", 0,
+          WS_KEY_PASSPHRASE_E },
+    #endif
+    #ifndef WOLFSSH_NO_AES_GCM
+        { "aes256-gcm", osshEncGcmKey, "secret", 0, WS_SUCCESS },
+        { "aes256-gcm, wrong passphrase", osshEncGcmKey, "Secret", 0,
+          WS_KEY_PASSPHRASE_E },
+        { "aes256-gcm, bad tag", osshEncGcmKey, "secret", 1,
+          WS_KEY_PASSPHRASE_E },
+    #endif
+        { "chacha20-poly1305", osshEncChachaKey, NULL, 0,
+          WS_UNIMPLEMENTED_E },
+        { "unencrypted", osshPlainKey, NULL, 0, WS_SUCCESS },
+    };
+    byte blob[512], orig[512];
+    word32 blobSz, origSz, passSz, i, j;
+    int ret, result = 0;
+
+    for (i = 0; i < (word32)(sizeof(cases) / sizeof(cases[0])); i++) {
+        blobSz = sizeof(blob);
+        ret = WS_StripOpenSshPem((const byte*)cases[i].pem,
+                (word32)WSTRLEN(cases[i].pem), blob, &blobSz);
+        if (ret != WS_SUCCESS) {
+            printf("DecryptOpenSshKey: %s: decode ret %d\n",
+                    cases[i].name, ret);
+            result = -1740;
+            continue;
+        }
+        if (cases[i].badTag)
+            blob[blobSz - 1] ^= 0x01; /* the tag ends the key */
+        WMEMCPY(orig, blob, blobSz);
+        origSz = blobSz;
+        passSz = cases[i].pass ? (word32)WSTRLEN(cases[i].pass) : 0;
+
+        ret = DecryptOpenSshKey(blob, &blobSz,
+                (const byte*)cases[i].pass, passSz, NULL);
+        if (ret != cases[i].expect) {
+            printf("DecryptOpenSshKey: %s: ret %d, expected %d\n",
+                    cases[i].name, ret, cases[i].expect);
+            result = -1741;
+            continue;
+        }
+        if (ret != WS_SUCCESS)
+            continue;
+
+        if (cases[i].pem == osshPlainKey) {
+            if (blobSz != origSz || WMEMCMP(blob, orig, blobSz) != 0) {
+                printf("DecryptOpenSshKey: %s: key changed\n",
+                        cases[i].name);
+                result = -1742;
+            }
+            continue;
+        }
+        if (IdentifyOpenSshKey(blob, blobSz, NULL) != ID_ED25519) {
+            printf("DecryptOpenSshKey: %s: key unreadable\n", cases[i].name);
+            result = -1743;
+        }
+        for (j = blobSz; j < origSz; j++) {
+            if (blob[j] != 0) {
+                printf("DecryptOpenSshKey: %s: tail not zeroed\n",
+                        cases[i].name);
+                result = -1744;
+                break;
+            }
+        }
+    }
+
+#ifndef WOLFSSH_NO_AES_CTR
+    /* A key with zero KDF rounds or a key count other than one is a
+     * format error, with a passphrase or without. */
+    for (j = 0; j < 4; j++) {
+        blobSz = sizeof(blob);
+        ret = WS_StripOpenSshPem((const byte*)osshEncCtrKey,
+                (word32)WSTRLEN(osshEncCtrKey), blob, &blobSz);
+        if (ret == WS_SUCCESS) {
+            word32 idx = (word32)sizeof("openssh-key-v1"), len = 0;
+
+            /* Skip the cipher and KDF names to reach the KDF options. */
+            for (i = 0; i < 3; i++) {
+                len = ((word32)blob[idx] << 24)
+                    | ((word32)blob[idx + 1] << 16)
+                    | ((word32)blob[idx + 2] << 8) | blob[idx + 3];
+                if (i < 2)
+                    idx += UINT32_SZ + len;
+            }
+            if (j < 2) {
+                /* The rounds end the KDF options. */
+                WMEMSET(blob + idx + len, 0, UINT32_SZ);
+            }
+            else {
+                idx += UINT32_SZ + len;
+                blob[idx + UINT32_SZ - 1] = 2;
+            }
+            ret = DecryptOpenSshKey(blob, &blobSz,
+                    (j % 2) ? (const byte*)"secret" : NULL,
+                    (j % 2) ? 6 : 0, NULL);
+        }
+        if (ret != WS_KEY_FORMAT_E) {
+            printf("DecryptOpenSshKey: %s, %s passphrase: ret %d\n",
+                    (j < 2) ? "zero rounds" : "two keys",
+                    (j % 2) ? "with" : "no", ret);
+            result = -1745;
+        }
+    }
+
+    /* A byte past the private section, where a tag would end, is a
+     * format error, with a passphrase or without. */
+    for (j = 0; j < 2; j++) {
+        blobSz = sizeof(blob);
+        ret = WS_StripOpenSshPem((const byte*)osshEncCtrKey,
+                (word32)WSTRLEN(osshEncCtrKey), blob, &blobSz);
+        if (ret == WS_SUCCESS && blobSz < sizeof(blob)) {
+            blob[blobSz++] = 0;
+            ret = DecryptOpenSshKey(blob, &blobSz,
+                    j ? (const byte*)"secret" : NULL, j ? 6 : 0, NULL);
+        }
+        if (ret != WS_KEY_FORMAT_E) {
+            printf("DecryptOpenSshKey: trailing byte, %s passphrase: "
+                    "ret %d\n", j ? "with" : "no", ret);
+            result = -1746;
+        }
+    }
+#endif
+
+#ifndef WOLFSSH_NO_AES_GCM
+    /* A byte past the GCM tag is a format error. */
+    blobSz = sizeof(blob);
+    ret = WS_StripOpenSshPem((const byte*)osshEncGcmKey,
+            (word32)WSTRLEN(osshEncGcmKey), blob, &blobSz);
+    if (ret == WS_SUCCESS && blobSz < sizeof(blob)) {
+        blob[blobSz++] = 0;
+        ret = DecryptOpenSshKey(blob, &blobSz,
+                (const byte*)"secret", 6, NULL);
+    }
+    if (ret != WS_KEY_FORMAT_E) {
+        printf("DecryptOpenSshKey: aes256-gcm, byte past tag: ret %d\n",
+                ret);
+        result = -1747;
+    }
+#endif
+
+    return result;
+}
+#endif /* WOLFSSH_TEST_INTERNAL && WOLFSSH_PBKDF_BCRYPT &&
+        * !WOLFSSH_NO_ED25519 */
 
 
 #if defined(WOLFSSH_TEST_INTERNAL) && !defined(WOLFSSH_NO_ED25519)
@@ -33258,6 +33500,13 @@ int wolfSSH_UnitTest(int argc, char** argv)
 #if defined(WOLFSSH_TEST_INTERNAL) && !defined(WOLFSSH_NO_AES_CTR)
     unitResult = test_OpenSshKeyKdfHeader();
     printf("OpenSshKeyKdfHeader: %s\n",
+            (unitResult == 0 ? "SUCCESS" : "FAILED"));
+    testResult = testResult || unitResult;
+#endif
+#if defined(WOLFSSH_TEST_INTERNAL) && defined(WOLFSSH_PBKDF_BCRYPT) && \
+    !defined(WOLFSSH_NO_ED25519)
+    unitResult = test_DecryptOpenSshKey();
+    printf("DecryptOpenSshKey: %s\n",
             (unitResult == 0 ? "SUCCESS" : "FAILED"));
     testResult = testResult || unitResult;
 #endif

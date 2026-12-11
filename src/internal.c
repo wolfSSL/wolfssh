@@ -609,6 +609,9 @@ const char* GetErrorString(int err)
         case WS_CHANREQ_FAILED:
             return "peer refused channel request";
 
+        case WS_KEY_PASSPHRASE_E:
+            return "key passphrase missing or wrong";
+
         case WS_AUTH_PENDING:
             return "userauth is still pending (callback would block)";
 

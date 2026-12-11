@@ -3225,6 +3225,130 @@ static void test_wolfSSH_ReadKey_file_mldsaPub(void)
 }
 
 
+#if defined(WOLFSSH_PBKDF_BCRYPT) && \
+    !defined(WOLFSSH_NO_ECDSA_SHA2_NISTP256) && !defined(WOLFSSH_NO_AES_CTR)
+/* keys/id_ecdsa_enc */
+static const char osshEncEcdsaKey[] =
+    "-----BEGIN OPENSSH PRIVATE KEY-----\n"
+    "b3BlbnNzaC1rZXktdjEAAAAACmFlczI1Ni1jdHIAAAAGYmNyeXB0AAAAGAAAABBWgZRgKO\n"
+    "uqOVcMJ9dlxmc6AAAABAAAAAEAAABoAAAAE2VjZHNhLXNoYTItbmlzdHAyNTYAAAAIbmlz\n"
+    "dHAyNTYAAABBBMCp0GAKnxthKraRBDjz9R3wjLoyOdv9+kHct9IT/WTH1VpoTgUveL0aDa\n"
+    "8NXR4sYzc9aSwU0+FQvG1xgnKNoGMAAACwAcYvvppQd5WHbyajauyPWJQBz4Wyk/sn/+3H\n"
+    "Cx2kiJRr0i/2So0FW+W1atPoyU7IjINyKdGTmgv9pbfJn4c1cNrwG+kITK1Bvu5g3wBBiq\n"
+    "209yCIGoGxkjdloOnvPED5QTsyWx6qtooIcxc73Z6LlTVsaSjdqMhUJYIpTUNtb5eJ88E0\n"
+    "F3mE36FFaZ7LSGIGdQz0kexg32h0Y3ctssbrPAMj44/tHfO4L+ZMFBS8omY=\n"
+    "-----END OPENSSH PRIVATE KEY-----\n";
+#endif
+
+/* An encrypted OpenSSH private key in a buffer reads only with its
+ * passphrase, and a CTX refuses it as needing one. */
+static void test_wolfSSH_ReadKey_buffer_encrypted(void)
+{
+#if defined(WOLFSSH_PBKDF_BCRYPT) && \
+    !defined(WOLFSSH_NO_ECDSA_SHA2_NISTP256) && !defined(WOLFSSH_NO_AES_CTR)
+    static const byte pass[] = "wolfssh";
+    static const byte badPass[] = "wolfSSH";
+    const word32 passSz = (word32)sizeof(pass) - 1;
+    const byte* encKey = (const byte*)osshEncEcdsaKey;
+    const word32 encKeySz = (word32)sizeof(osshEncEcdsaKey) - 1;
+    byte* out = NULL;
+    const byte* outType = NULL;
+    word32 outSz = 0;
+    word32 outTypeSz = 0;
+#ifndef NO_WOLFSSH_SERVER
+    WOLFSSH_CTX* ctx;
+#endif
+
+    AssertIntEQ(wolfSSH_ReadKey_buffer(encKey, encKeySz,
+            WOLFSSH_FORMAT_OPENSSH, &out, &outSz, &outType, &outTypeSz,
+            NULL), WS_KEY_PASSPHRASE_E);
+    AssertNull(out);
+    AssertIntEQ(wolfSSH_ReadKey_buffer_pass(encKey, encKeySz,
+            WOLFSSH_FORMAT_OPENSSH, &out, &outSz, &outType, &outTypeSz, 1,
+            badPass, passSz, NULL), WS_KEY_PASSPHRASE_E);
+    AssertNull(out);
+
+    AssertIntEQ(wolfSSH_ReadKey_buffer_pass(encKey, encKeySz,
+            WOLFSSH_FORMAT_OPENSSH, &out, &outSz, &outType, &outTypeSz, 1,
+            pass, passSz, NULL), WS_SUCCESS);
+    AssertNotNull(out);
+    AssertIntEQ(outTypeSz, (word32)WSTRLEN("ecdsa-sha2-nistp256"));
+    AssertIntEQ(WMEMCMP(outType, "ecdsa-sha2-nistp256", outTypeSz), 0);
+    WFREE(out, NULL, DYNTYPE_PRIVKEY);
+
+#ifndef NO_WOLFSSH_SERVER
+    AssertNotNull(ctx = wolfSSH_CTX_new(WOLFSSH_ENDPOINT_SERVER, NULL));
+    AssertIntEQ(wolfSSH_CTX_UsePrivateKey_buffer(ctx, encKey, encKeySz,
+            WOLFSSH_FORMAT_OPENSSH), WS_KEY_PASSPHRASE_E);
+    wolfSSH_CTX_free(ctx);
+#endif
+#endif
+}
+
+
+/* An encrypted OpenSSH private key reads only with its passphrase. */
+static void test_wolfSSH_ReadKey_file_encrypted(void)
+{
+#if defined(WOLFSSH_PBKDF_BCRYPT) && !defined(NO_FILESYSTEM) && \
+    !defined(WOLFSSH_USER_FILESYSTEM) && !defined(WOLFSSH_ZEPHYR) && \
+    !defined(WOLFSSH_NO_ECDSA_SHA2_NISTP256) && !defined(WOLFSSH_NO_AES_CTR)
+    static const char encPath[] = "./keys/id_ecdsa_enc";
+    static const char plainPath[] = "./keys/id_ecdsa";
+    static const byte pass[] = "wolfssh";
+    static const byte badPass[] = "wolfSSH";
+    const word32 passSz = (word32)sizeof(pass) - 1;
+    byte buf[1024];
+    byte* out = NULL;
+    const byte* outType = NULL;
+    word32 outSz = 0;
+    word32 outTypeSz = 0;
+    byte isPrivate = 0;
+
+    /* No passphrase, an empty one, and a wrong one. */
+    AssertIntEQ(wolfSSH_ReadKey_file(encPath, &out, &outSz,
+            &outType, &outTypeSz, &isPrivate, NULL), WS_KEY_PASSPHRASE_E);
+    AssertNull(out);
+    AssertIntEQ(wolfSSH_ReadKey_file_ex(encPath, &out, &outSz,
+            &outType, &outTypeSz, &isPrivate, pass, 0, NULL),
+            WS_KEY_PASSPHRASE_E);
+    AssertNull(out);
+    AssertIntEQ(wolfSSH_ReadKey_file_ex(encPath, &out, &outSz,
+            &outType, &outTypeSz, &isPrivate, badPass, passSz, NULL),
+            WS_KEY_PASSPHRASE_E);
+    AssertNull(out);
+
+    /* The right passphrase, into an allocated buffer. */
+    AssertIntEQ(wolfSSH_ReadKey_file_ex(encPath, &out, &outSz,
+            &outType, &outTypeSz, &isPrivate, pass, passSz, NULL),
+            WS_SUCCESS);
+    AssertNotNull(out);
+    AssertIntEQ(isPrivate, 1);
+    AssertIntEQ(outTypeSz, (word32)WSTRLEN("ecdsa-sha2-nistp256"));
+    AssertIntEQ(WMEMCMP(outType, "ecdsa-sha2-nistp256", outTypeSz), 0);
+    WFREE(out, NULL, DYNTYPE_PRIVKEY);
+
+    /* The right passphrase, into the caller's buffer: outSz shrinks to
+     * the decrypted key. */
+    out = buf;
+    outSz = (word32)sizeof(buf);
+    AssertIntEQ(wolfSSH_ReadKey_file_ex(encPath, &out, &outSz,
+            &outType, &outTypeSz, &isPrivate, pass, passSz, NULL),
+            WS_SUCCESS);
+    AssertTrue(out == buf);
+    AssertIntGT(outSz, 0);
+    AssertIntLT(outSz, (word32)sizeof(buf));
+    AssertIntEQ(WMEMCMP(outType, "ecdsa-sha2-nistp256", outTypeSz), 0);
+
+    /* An unencrypted key ignores a passphrase. */
+    out = NULL;
+    AssertIntEQ(wolfSSH_ReadKey_file_ex(plainPath, &out, &outSz,
+            &outType, &outTypeSz, &isPrivate, pass, passSz, NULL),
+            WS_SUCCESS);
+    AssertNotNull(out);
+    WFREE(out, NULL, DYNTYPE_PRIVKEY);
+#endif
+}
+
 #ifdef WOLFSSH_SCP
 
 static int my_ScpRecv(WOLFSSH* ssh, int state, const char* basePath,
@@ -12099,6 +12223,8 @@ int wolfSSH_ApiTest(int argc, char** argv)
     test_wolfSSH_ReadKey_sshNoComment();
     test_wolfSSH_ReadKey_sshMaxSize();
     test_wolfSSH_ReadKey_file_mldsaPub();
+    test_wolfSSH_ReadKey_buffer_encrypted();
+    test_wolfSSH_ReadKey_file_encrypted();
     test_wolfSSH_QueryAlgoList();
     test_wolfSSH_SetMaxAuthAttempts();
     test_wolfSSH_StrictKex();
