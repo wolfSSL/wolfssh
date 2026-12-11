@@ -4054,6 +4054,7 @@ static int test_CheckAuthKeysLineTypes(void)
         "ssh-mldsa87-es384@wolfssl.com",
     #endif
     #ifndef WOLFSSH_NO_MLDSA44_ED25519
+        "ssh-mldsa44-ed25519",
         "ssh-mldsa44-ed25519@openssh.com",
     #endif
     #ifndef WOLFSSH_NO_MLDSA65_ED25519

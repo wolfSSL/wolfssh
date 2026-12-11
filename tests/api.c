@@ -48,6 +48,9 @@
 #include <wolfssh/internal.h>
 #include <wolfssh/log.h>
 #include <wolfssl/wolfcrypt/asn_public.h>
+#ifdef WOLFSSH_KEYGEN
+    #include <wolfssh/keygen.h>
+#endif
 #ifdef WOLFSSH_SCP
     #include <wolfssh/wolfscp.h>
 #endif
@@ -700,7 +703,8 @@ static void test_wolfSSH_CTX_UsePrivateKey_buffer(void)
 }
 
 
-#ifdef WOLFSSH_CERTS
+#if defined(WOLFSSH_CERTS) || \
+    (!defined(NO_WOLFSSH_SERVER) && !defined(WOLFSSH_NO_MLDSA44_ED25519))
 static int load_file(const char* filename, byte** buf, word32* bufSz)
 {
     FILE* f = NULL;
@@ -756,7 +760,7 @@ static int load_file(const char* filename, byte** buf, word32* bufSz)
 
     return ret;
 }
-#endif /* WOLFSSH_CERTS */
+#endif
 
 
 #ifdef WOLFSSH_CERTS
@@ -915,6 +919,61 @@ static void test_wolfSSH_CTX_UseCert_buffer(void)
     free(key);
 #endif
 #endif /* WOLFSSH_CERTS */
+}
+
+
+/* A server's ML-DSA-44/Ed25519 host key is offered under both its names,
+ * and a key under either name replaces the other's slot. */
+static void test_wolfSSH_CTX_MlDsa44Ed25519HostKeyNames(void)
+{
+#if !defined(NO_WOLFSSH_SERVER) && !defined(WOLFSSH_NO_MLDSA44_ED25519)
+    WOLFSSH_CTX* ctx;
+    byte* key = NULL;
+    word32 keySz = 0;
+
+    ctx = wolfSSH_CTX_new(WOLFSSH_ENDPOINT_SERVER, NULL);
+    AssertNotNull(ctx);
+    AssertIntEQ(0, load_file("./keys/server-key-mldsa44ed25519",
+            &key, &keySz));
+    AssertIntEQ(WS_SUCCESS, wolfSSH_CTX_UsePrivateKey_buffer(ctx, key, keySz,
+            WOLFSSH_FORMAT_OPENSSH));
+    AssertIntEQ(2, ctx->publicKeyAlgoCount);
+    AssertIntEQ(ID_MLDSA44_ED25519, ctx->publicKeyAlgo[0]);
+    AssertIntEQ(ID_MLDSA44_ED25519_OPENSSH, ctx->publicKeyAlgo[1]);
+
+#ifdef WOLFSSH_KEYGEN
+    {
+        /* The key file has the @openssh.com name, keygen the other. */
+        const word32 genKeyBufSz = 8192;
+        byte* genKey;
+        int genKeySz;
+
+        genKey = (byte*)malloc(genKeyBufSz);
+        AssertNotNull(genKey);
+        genKeySz = wolfSSH_MakeMlDsaCompositeKey(genKey, genKeyBufSz,
+                WOLFSSH_MLDSAKEY_44, WOLFSSH_COMPOSITE_TRAD_ED25519);
+        AssertIntGT(genKeySz, 0);
+
+        AssertIntEQ(WS_SUCCESS, wolfSSH_CTX_UsePrivateKey_buffer(ctx, genKey,
+                (word32)genKeySz, WOLFSSH_FORMAT_OPENSSH));
+        AssertIntEQ(1, ctx->privateKeyCount);
+        AssertIntEQ(ID_MLDSA44_ED25519, ctx->privateKey[0].publicKeyFmt);
+        AssertIntEQ(2, ctx->publicKeyAlgoCount);
+
+        AssertIntEQ(WS_SUCCESS, wolfSSH_CTX_UsePrivateKey_buffer(ctx, key,
+                keySz, WOLFSSH_FORMAT_OPENSSH));
+        AssertIntEQ(1, ctx->privateKeyCount);
+        AssertIntEQ(ID_MLDSA44_ED25519_OPENSSH,
+                ctx->privateKey[0].publicKeyFmt);
+        AssertIntEQ(2, ctx->publicKeyAlgoCount);
+
+        free(genKey);
+    }
+#endif
+
+    wolfSSH_CTX_free(ctx);
+    free(key);
+#endif
 }
 
 
@@ -11076,6 +11135,29 @@ static void test_wolfSSH_CheckAlgoList(void)
     AssertIntEQ(wolfSSH_CTX_SetAlgoListCipher(ctx, listBuf),
             WS_INVALID_ALGO_ID);
 
+#ifndef WOLFSSH_NO_MLDSA44_ED25519
+    /* Both names of the ML-DSA-44/Ed25519 key are key algorithms. */
+    {
+        const char* keyName;
+        int seenOssh = 0;
+        int seenIetf = 0;
+
+        queryIdx = 0;
+        for (keyName = wolfSSH_QueryKey(&queryIdx); keyName != NULL;
+                keyName = wolfSSH_QueryKey(&queryIdx)) {
+            if (WSTRCMP(keyName, "ssh-mldsa44-ed25519@openssh.com") == 0)
+                seenOssh = 1;
+            if (WSTRCMP(keyName, "ssh-mldsa44-ed25519") == 0)
+                seenIetf = 1;
+        }
+        AssertIntEQ(seenOssh, 1);
+        AssertIntEQ(seenIetf, 1);
+        AssertIntEQ(wolfSSH_CTX_SetAlgoListKey(ctx,
+                "ssh-mldsa44-ed25519,ssh-mldsa44-ed25519@openssh.com"),
+                WS_SUCCESS);
+    }
+#endif
+
     /* Reduced-crypto builds may have only one cipher. */
     if (secondCipher != NULL) {
         WSNPRINTF(listBuf, sizeof(listBuf), "%s,%s",
@@ -12069,6 +12151,7 @@ int wolfSSH_ApiTest(int argc, char** argv)
     test_wolfSSH_DoModes();
     test_wolfSSH_CTX_UsePrivateKey_buffer();
     test_wolfSSH_CTX_UseCert_buffer();
+    test_wolfSSH_CTX_MlDsa44Ed25519HostKeyNames();
     test_wolfSSH_CTX_UseCert_file();
     test_wolfSSH_CTX_AddRootCert_file();
     test_wolfSSH_CTX_AddRootCert_bundle();

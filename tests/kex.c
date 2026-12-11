@@ -527,6 +527,9 @@ int wolfSSH_KexTest(int argc, char** argv)
     AssertIntEQ(
         wolfSSH_KexTest_MlDsaHostKey("ssh-mldsa44-ed25519@openssh.com"),
         EXIT_SUCCESS);
+    /* The draft-ietf-sshm-composite-sigs name, for the same key. */
+    AssertIntEQ(wolfSSH_KexTest_MlDsaHostKey("ssh-mldsa44-ed25519"),
+        EXIT_SUCCESS);
 #endif
 #ifndef WOLFSSH_NO_MLDSA44_ES256
     AssertIntEQ(wolfSSH_KexTest_MlDsaHostKey("ssh-mldsa44-es256@wolfssl.com"),
