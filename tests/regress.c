@@ -4100,6 +4100,71 @@ static void TestRekeyHoldsChannelOpen(void)
 }
 #endif /* WOLFSSH_FWD */
 
+/* RFC 4253 section 7.1: a CHANNEL_OPEN right behind the client's rekey
+ * KEXINIT ends the session. The server's KEXINIT and DISCONNECT are all it
+ * sends, with no confirmation inside its own window. */
+static void TestPeerRekeyChannelOpenDisconnects(void)
+{
+    KexReplyHarness harness;
+    KexReplyRunResult result;
+    WOLFSSH_CHANNEL* channel;
+    word32 step, msgCount;
+    int ret, err = WS_SUCCESS;
+
+    InitKexReplyHarness(&harness, REGRESS_DEFAULT_KEY_ALGO,
+            REGRESS_DEFAULT_KEY_PATH, 0, NULL);
+    RunKexReplyHandshake(&harness, &result);
+    AssertTrue(result.clientSuccess);
+    AssertTrue(result.serverSuccess);
+
+    /* Without its session channel the server would confirm a new one. */
+    AssertIntEQ(ChannelRemove(harness.server,
+            harness.server->channelList->channel, WS_CHANNEL_ID_SELF),
+            WS_SUCCESS);
+    AssertIntEQ(harness.server->channelListSz, 0);
+
+    AssertIntEQ(wolfSSH_TriggerKeyExchange(harness.client), WS_SUCCESS);
+
+    /* A client that breaks the rule: the open is not held. */
+    channel = ChannelNew(harness.client, ID_CHANTYPE_SESSION, 1024, 1024);
+    AssertNotNull(channel);
+    AssertIntEQ(ChannelAppend(harness.client, channel), WS_SUCCESS);
+    msgCount = harness.client->txMsgCount;
+    harness.client->isKeying &= ~WOLFSSH_SELF_IS_KEYING;
+    AssertIntEQ(SendChannelOpenSession(harness.client, channel), WS_SUCCESS);
+    harness.client->isKeying |= WOLFSSH_SELF_IS_KEYING;
+    AssertIntEQ(harness.client->txMsgCount, msgCount + 1);
+
+    for (step = 0; step < REGRESS_MAX_HANDSHAKE_STEPS &&
+            harness.serverIo.inbound.len > 0; step++) {
+        ret = wolfSSH_worker(harness.server, NULL);
+        if (ret < WS_SUCCESS) {
+            err = wolfSSH_get_error(harness.server);
+            if (!IsPumpRetryable(err))
+                break;
+            err = WS_SUCCESS;
+        }
+    }
+    AssertIntEQ(err, WS_MSGID_NOT_ALLOWED_E);
+    AssertTrue(harness.server->disconnected);
+    AssertIntEQ(harness.server->channelListSz, 0);
+
+    msgCount = harness.client->rxMsgCount;
+    for (step = 0; step < REGRESS_MAX_HANDSHAKE_STEPS &&
+            harness.clientIo.inbound.len > 0; step++) {
+        ret = wolfSSH_worker(harness.client, NULL);
+        if (ret < WS_SUCCESS &&
+                !IsPumpRetryable(wolfSSH_get_error(harness.client)))
+            break;
+    }
+    AssertIntEQ(harness.clientIo.inbound.len, 0);
+    AssertIntEQ(wolfSSH_get_error(harness.client), WS_DISCONNECT);
+    AssertIntEQ(harness.client->rxMsgCount - msgCount, 2);
+    AssertIntEQ(channel->openConfirmed, 0);
+
+    FreeKexReplyHarness(&harness);
+}
+
 #endif /* KEXDH_REPLY_REGRESS_KEX_ALGO */
 
 /* Shared with the client-side forwarding tests below. */
@@ -26890,6 +26955,7 @@ int main(int argc, char** argv)
     #ifdef WOLFSSH_FWD
     TestRekeyHoldsChannelOpen();
     #endif
+    TestPeerRekeyChannelOpenDisconnects();
     #ifndef WOLFSSH_NO_AES_GCM
     TestTerrapinInjectionAcceptedWithoutStrictKex();
     #endif
