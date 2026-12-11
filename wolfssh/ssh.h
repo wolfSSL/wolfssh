@@ -160,12 +160,26 @@ WOLFSSH_API int wolfSSH_ReadKey_buffer_ex(const byte* in, word32 inSz, int forma
 WOLFSSH_API int wolfSSH_ReadKey_buffer(const byte* in, word32 inSz, int format,
         byte** out, word32* outSz, const byte** outType, word32* outTypeSz,
         void* heap);
+/* As wolfSSH_ReadKey_buffer_ex(), with a passphrase as for
+ * wolfSSH_ReadKey_file_ex(). */
+WOLFSSH_API int wolfSSH_ReadKey_buffer_pass(const byte* in, word32 inSz,
+        int format, byte** out, word32* outSz,
+        const byte** outType, word32* outTypeSz, int isPrivate,
+        const byte* passphrase, word32 passphraseSz, void* heap);
 WOLFSSH_API int wolfSSH_ReadPublicKey_buffer(const byte* in, word32 inSz, int format,
         byte** out, word32* outSz, const byte** outType, word32* outTypeSz,
         void* heap);
 WOLFSSH_API int wolfSSH_ReadKey_file(const char* name,
         byte** out, word32* outSz, const byte** outType, word32* outTypeSz,
         byte* isPrivate, void* heap);
+/* As wolfSSH_ReadKey_file(), decrypting an encrypted OpenSSH private key
+ * with passphrase (needs WOLFSSH_PBKDF_BCRYPT) into an unencrypted one.
+ * Such a key with no passphrase or a wrong one is WS_KEY_PASSPHRASE_E.
+ * Other keys ignore the passphrase. */
+WOLFSSH_API int wolfSSH_ReadKey_file_ex(const char* name,
+        byte** out, word32* outSz, const byte** outType, word32* outTypeSz,
+        byte* isPrivate, const byte* passphrase, word32 passphraseSz,
+        void* heap);
 
 #if defined(WOLFSSH_CERTS) || defined(WOLFSSH_OSSH_CERTS)
 /* Decodes a PEM/DER X.509 cert or OpenSSH cert line, detected from content.
