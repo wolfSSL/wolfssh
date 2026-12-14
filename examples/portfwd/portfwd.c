@@ -347,7 +347,7 @@ static int portfwdRemoteFwdCb(WS_FwdCbAction action, void* ctx,
             if (st->appFd == (SOCKET_T)-1) {
                 printf("Couldn't connect to forward target %s:%u\n",
                         st->fwdToHost, st->fwdToPort);
-                ret = WS_FWD_SETUP_E;
+                ret = WS_FWD_CONNECT_E;
             }
             break;
         case WOLFSSH_FWD_CHANNEL_ID:
