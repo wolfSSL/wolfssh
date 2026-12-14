@@ -181,18 +181,22 @@ int SearchForPubKey(const char* path, const char* authKeysFile,
 word32 wolfsshd_test_MaxLineSz(void);
 #if defined(WOLFSSH_HAVE_LIBCRYPT) || defined(WOLFSSH_HAVE_LIBLOGIN)
 int CheckPasswordHashUnix(const char* input, const char* stored);
+/* Copies out the setting CheckPasswordHashUnix() last gave crypt(). */
+void wolfSSHD_GetLastCryptSettingForTest(char* out, word32 outSz);
 #endif
 #ifdef WOLFSSHD_HAVE_SHADOW
-void GetFakeHashFromTemplate(const char* tmpl, char* out, word32 outSz);
+word32 GetFakeHashFromTemplate(const char* tmpl, char* out, word32 outSz);
 #ifdef WOLFSSHD_UNIT_TEST
 /* Pure test hooks under HAVE_SHADOW && WOLFSSHD_UNIT_TEST. */
 void wolfSSHD_SetCachedFakeHashForTest(const char* hash);
 void wolfSSHD_GetCachedFakeHashForTest(char* out, word32 outSz);
-int wolfSSHD_GetCachedFakeHashCountForTest(void);
-/* Parses one "user:hash:..." line into the fake-hash cache. */
+int wolfSSHD_GetFakeHashGroupCountForTest(void);
+/* Counts one "user:hash:..." line's hash settings. */
 void AddShadowLineToFakeHashCache(char* line);
-/* Reads a shadow file stream line by line into the fake-hash cache. */
+/* Reads a shadow file stream line by line into the hash counts. */
 void ScanShadowFile(WFILE* f);
+/* Picks the most used hash settings as the fake-hash template. */
+void SelectFakeHash(void);
 #ifndef WOLFSSH_USE_PAM
 /* Returns 1 when the shadow aging fields deny the account a login. */
 int IsShadowExpired(const struct spwd* sp, long today);

@@ -2990,122 +2990,62 @@ static int test_DefaultUserAuth_OOBRead(void)
 
 #ifdef WOLFSSHD_HAVE_SHADOW
 /* Coverage for GetFakeHashFromTemplate's format-specific branches: bcrypt's
- * fixed-width copy, the dollar-counting split used by SHA/MD5/yescrypt, and
- * the buffer-bound fallbacks that must not overflow `out`. */
+ * fixed-width salt, the last-field salt used by SHA/MD5/yescrypt, and the
+ * fallbacks that must not overflow `out`. */
 static int test_GetFakeHashFromTemplate(void)
 {
     int ret = WS_SUCCESS;
     char out[256];
+    word32 paramsSz;
+    static const struct {
+        const char* desc;
+        const char* tmpl;
+        const char* expected;
+        word32 paramsSz;
+    } cases[] = {
+        { "Non modular crypt template gives no template",
+          "plaintextnotahash", "!", 0 },
+        { "bcrypt keeps prefix and salt length, drops digest",
+          "$2b$12$abcdefghijklmnopqrstuvXYZZYXWVUTSRQPONMLKJIHGFEDCBA",
+          "!$2b$12$......................", 7 },
+        { "Bare \"$2$NN$\" bcrypt has a 6-byte prefix",
+          "$2$12$abcdefghijklmnopqrstuvXYZZYXWVUTSRQPONMLKJIHGFEDCBA",
+          "!$2$12$......................", 6 },
+        { "bcrypt shorter than its salt gives no template",
+          "$2a$10$tooshort", "!", 0 },
+        { "SHA-512 keeps rounds, drops salt and digest",
+          "$6$rounds=5000$realsaltvalue$realdigestshouldnotappearhere",
+          "!$6$rounds=5000$.............$", 15 },
+        { "yescrypt keeps its parameter field",
+          "$y$j9T$MEylQjsvZvaS7.Sms/LUq0$KtOfa.VfHpDrcnj.G8ltLcn2YZokWC",
+          "!$y$j9T$......................$", 7 },
+        { "Empty SHA-512 salt keeps rounds",
+          "$6$rounds=10000$$digest", "!$6$rounds=10000$$", 16 },
+        { "Empty yescrypt salt keeps the parameter field",
+          "$y$j9T$$digest", "!$y$j9T$$", 7 },
+        { "SunMD5 salt can end with a second '$'",
+          "$md5,rounds=904$saltsalt$$digest",
+          "!$md5,rounds=904$........$$", 16 },
+        { "A single '$' gives no template",
+          "$onlyonedollar", "!", 0 },
+        { "SunMD5 id with no other '$' gives no template",
+          "$md5digest", "!", 0 },
+        { "No salt between id and digest gives no template",
+          "$6$digest", "!", 0 },
+    };
+    size_t i;
 
-    Log("    Non modular-crypt-format template falls back to '!' alone: ");
-    WMEMSET(out, 0, sizeof(out));
-    GetFakeHashFromTemplate("plaintextnotahash", out, sizeof(out));
-    /* Must be "!" alone, not "!*": CheckPasswordHashUnix only reuses the
-     * stored salt when storedSz > 1, so a bare "!" correctly falls through
-     * to the fixed-cost fakeHashSHA512 salt instead of reusing a "*" that
-     * fails crypt() immediately and skips that cost. */
-    if (out[0] == '!' && out[1] == '\0') {
-        Log(" PASSED.\n");
-    }
-    else {
-        Log(" FAILED.\n");
-        ret = WS_FATAL_ERROR;
-    }
-
-    if (ret == WS_SUCCESS) {
-        /* bcrypt: prefix+cost (7) + salt (22) copied, never the 31-byte
-         * digest that follows. */
-        const char* bcryptTmpl =
-            "$2b$12$abcdefghijklmnopqrstuvXYZZYXWVUTSRQPONMLKJIHGFEDCBA";
-
-        Log("    bcrypt template copies only prefix+salt, not digest: ");
-        WMEMSET(out, 0, sizeof(out));
-        GetFakeHashFromTemplate(bcryptTmpl, out, sizeof(out));
-        if (out[0] == '!' && WSTRLEN(out) == 1 + 7 + 22 &&
-                WSTRNCMP(out + 1, bcryptTmpl, 4) == 0 &&
-                WSTRSTR(out, "XYZZYXWVUTSRQPONMLKJIHGFEDCBA") == NULL &&
-                WSTRSTR(out, "abcdefghijklmnopqrstuv") == NULL) {
+    for (i = 0; i < sizeof(cases) / sizeof(cases[0]) && ret == WS_SUCCESS;
+            i++) {
+        Log("    %s: ", cases[i].desc);
+        WMEMSET(out, 0x5A, sizeof(out));
+        paramsSz = GetFakeHashFromTemplate(cases[i].tmpl, out, sizeof(out));
+        if (WSTRCMP(out, cases[i].expected) == 0 &&
+                paramsSz == cases[i].paramsSz) {
             Log(" PASSED.\n");
         }
         else {
-            Log(" FAILED.\n");
-            ret = WS_FATAL_ERROR;
-        }
-    }
-
-    if (ret == WS_SUCCESS) {
-        /* Legacy "$2$NN$" bcrypt has a 6-byte prefix, one shorter than
-         * "$2b$NN$"'s 7. */
-        const char* bcryptBareTmpl =
-            "$2$12$abcdefghijklmnopqrstuvXYZZYXWVUTSRQPONMLKJIHGFEDCBA";
-
-        Log("    Bare \"$2$NN$\" bcrypt template copies only prefix+salt, "
-            "not digest: ");
-        WMEMSET(out, 0, sizeof(out));
-        GetFakeHashFromTemplate(bcryptBareTmpl, out, sizeof(out));
-        if (out[0] == '!' && WSTRLEN(out) == 1 + 6 + 22 &&
-                WSTRNCMP(out + 1, bcryptBareTmpl, 3) == 0 &&
-                WSTRSTR(out, "XYZZYXWVUTSRQPONMLKJIHGFEDCBA") == NULL) {
-            Log(" PASSED.\n");
-        }
-        else {
-            Log(" FAILED.\n");
-            ret = WS_FATAL_ERROR;
-        }
-    }
-
-    if (ret == WS_SUCCESS) {
-        const char* bcryptTruncated = "$2a$10$tooshort";
-
-        Log("    bcrypt template shorter than salt length is not overrun: ");
-        WMEMSET(out, 0, sizeof(out));
-        GetFakeHashFromTemplate(bcryptTruncated, out, sizeof(out));
-        if (out[0] == '!' &&
-                WSTRLEN(out) == 1 + WSTRLEN(bcryptTruncated)) {
-            Log(" PASSED.\n");
-        }
-        else {
-            Log(" FAILED.\n");
-            ret = WS_FATAL_ERROR;
-        }
-    }
-
-    if (ret == WS_SUCCESS) {
-        /* $6$rounds=5000$salt$digest -- prevDollarIdx sits just before the
-         * real salt, so the copied prefix is "$6$rounds=5000$"; both the
-         * real salt and digest are dropped and replaced by a fixed dummy
-         * salt, keeping only the algorithm id and rounds cost. */
-        const char* sha512Tmpl =
-            "$6$rounds=5000$realsaltvalue$realdigestshouldnotappearhere";
-
-        Log("    SHA-512 template drops real salt and digest, keeps "
-            "prefix+rounds: ");
-        WMEMSET(out, 0, sizeof(out));
-        GetFakeHashFromTemplate(sha512Tmpl, out, sizeof(out));
-        if (WSTRCMP(out, "!$6$rounds=5000$wolfSSHFakeSalt$") == 0 &&
-                WSTRSTR(out, "realsaltvalue") == NULL &&
-                WSTRSTR(out, "realdigestshouldnotappearhere") == NULL) {
-            Log(" PASSED.\n");
-        }
-        else {
-            Log(" FAILED.\n");
-            ret = WS_FATAL_ERROR;
-        }
-    }
-
-    if (ret == WS_SUCCESS) {
-        /* Only a single '$' in the whole template: dollarCount < 3, so this
-         * must fall back to '!*' rather than reading past the template. */
-        const char* singleDollar = "$onlyonedollar";
-
-        Log("    Template with fewer than 3 salt dollars falls back: ");
-        WMEMSET(out, 0, sizeof(out));
-        GetFakeHashFromTemplate(singleDollar, out, sizeof(out));
-        if (out[0] == '!' && WSTRCMP(out + 1, "*") == 0) {
-            Log(" PASSED.\n");
-        }
-        else {
-            Log(" FAILED.\n");
+            Log(" FAILED: got \"%s\", %u.\n", out, paramsSz);
             ret = WS_FATAL_ERROR;
         }
     }
@@ -3119,8 +3059,8 @@ static int test_GetFakeHashFromTemplate(void)
 
         Log("    Undersized output buffer is not overrun: ");
         WMEMSET(tiny, 0, sizeof(tiny));
-        GetFakeHashFromTemplate(sha512Tmpl, tiny, sizeof(tiny));
-        if (tiny[0] == '!' && WSTRLEN(tiny) < sizeof(tiny)) {
+        paramsSz = GetFakeHashFromTemplate(sha512Tmpl, tiny, sizeof(tiny));
+        if (WSTRCMP(tiny, "!") == 0 && paramsSz == 0) {
             Log(" PASSED.\n");
         }
         else {
@@ -3150,6 +3090,14 @@ static int test_GetFakeHashFromTemplate(void)
 
 
 #ifdef WOLFSSHD_HAVE_SHADOW
+/* Returns 1 when this libc's crypt() implements the scheme of settings. */
+static int CryptTakes(const char* settings, word32 paramsSz)
+{
+    const char* res = crypt("", settings);
+
+    return res != NULL && WSTRNCMP(res, settings, paramsSz) == 0;
+}
+
 /* wolfSSHD_AuthInit() (which populates cachedFakeHash) is never called by
  * this suite, so seed it directly to exercise DoFakePasswordCheck(), which
  * RequestAuthentication calls after DoCheckUser rejects the nonexistent
@@ -3224,6 +3172,66 @@ static int test_CachedFakeHashConsumption(void)
     return ret;
 }
 
+/* The checks for a missing user and for an account with no hash must give
+ * crypt() the cached template, or the fixed setting when there is none. */
+static int test_CachedFakeHashSetting(void)
+{
+    int ret = WS_SUCCESS;
+    static const char tmpl[] = "!$6$rounds=6000$........$";
+    static const char fixed[] = "$6$rounds=5000$wolfSSHdFakeSalt$";
+    /* NULL is a missing user */
+    static const char* const stored[] = { NULL, "*", "!", "!!" };
+    const char* expected;
+    char actual[256];
+    WS_UserAuthData authData;
+    size_t i;
+    int cached;
+
+    if (!CryptTakes("$6$abc$", 3)) {
+        Log("    Skipping test: crypt() lacks SHA-512.\n");
+        return WS_SUCCESS;
+    }
+
+    for (cached = 1; cached >= 0; cached--) {
+        wolfSSHD_SetCachedFakeHashForTest(cached ? tmpl : NULL);
+        expected = cached ? tmpl + 1 : fixed;
+
+        for (i = 0; i < sizeof(stored) / sizeof(stored[0]) &&
+                ret == WS_SUCCESS; i++) {
+            Log("    Testing scenario: %s checked with %s template.",
+                (stored[i] == NULL) ? "missing user" : stored[i],
+                cached ? "a cached" : "no");
+            /* leave a different setting behind first */
+            (void)CheckPasswordHashUnix("guessme", "$6$other$digest");
+            if (stored[i] == NULL) {
+                WMEMSET(&authData, 0, sizeof(authData));
+                authData.type = WOLFSSH_USERAUTH_PASSWORD;
+                authData.sf.password.password = (const byte*)"guessme";
+                authData.sf.password.passwordSz = 7;
+                DoFakePasswordCheck(&authData);
+            }
+            else if (CheckPasswordHashUnix("guessme", stored[i]) !=
+                    WSSHD_AUTH_FAILURE) {
+                Log(" FAILED: not refused.\n");
+                ret = WS_FATAL_ERROR;
+                break;
+            }
+            wolfSSHD_GetLastCryptSettingForTest(actual, sizeof(actual));
+            if (WSTRCMP(actual, expected) != 0) {
+                Log(" FAILED: used \"%s\".\n", actual);
+                ret = WS_FATAL_ERROR;
+            }
+            else {
+                Log(" PASSED.\n");
+            }
+        }
+    }
+
+    wolfSSHD_SetCachedFakeHashForTest(NULL);
+
+    return ret;
+}
+
 /* Synthetic account used to drive CheckPasswordUnix's shadow-lookup
  * branches without depending on the host's real shadow file contents. */
 static struct passwd stub_shadow_test_pw;
@@ -3275,6 +3283,16 @@ static struct spwd* stub_getspnam_nullPassword(const char* name)
     WMEMSET(&stub_shadow_test_sp, 0, sizeof(stub_shadow_test_sp));
     stub_shadow_test_sp.sp_namp = (char*)"root";
     stub_shadow_test_sp.sp_pwdp = NULL;
+    return &stub_shadow_test_sp;
+}
+
+/* root has a modular hash of a scheme crypt() does not know. */
+static struct spwd* stub_getspnam_unknownScheme(const char* name)
+{
+    (void)name;
+    WMEMSET(&stub_shadow_test_sp, 0, sizeof(stub_shadow_test_sp));
+    stub_shadow_test_sp.sp_namp = (char*)"root";
+    stub_shadow_test_sp.sp_pwdp = (char*)"!$zz$abc$digest";
     return &stub_shadow_test_sp;
 }
 
@@ -3590,6 +3608,7 @@ static int test_AuthInit(void)
     struct spwd* (*savedGetspnam)(const char*);
     char expected[256];
     char actual[256];
+    word32 paramsSz;
 
     wolfSSHD_SetCachedFakeHashForTest(NULL);
 
@@ -3607,11 +3626,12 @@ static int test_AuthInit(void)
     }
 
     WMEMSET(expected, 0, sizeof(expected));
-    GetFakeHashFromTemplate(rootShadow->sp_pwdp, expected, sizeof(expected));
-
-    /* If the hash is not a valid modular crypt format (e.g. locked '!' or '*'),
-     * AuthInit intentionally skips it. Reflect that in expected. */
-    if (expected[0] == '\0' || expected[1] == '\0' || expected[1] == '*') {
+    /* A locked hash counts without its '!'. With no hash ('*', '!') or one
+     * crypt() does not take, AuthInit leaves the template empty. */
+    paramsSz = GetFakeHashFromTemplate(rootShadow->sp_pwdp +
+                (rootShadow->sp_pwdp[0] == '!'),
+                expected, sizeof(expected));
+    if (paramsSz == 0 || !CryptTakes(expected + 1, paramsSz)) {
         expected[0] = '\0';
     }
 
@@ -3707,22 +3727,58 @@ static int test_AuthInit_nullPasswordField(void)
     return ret;
 }
 
-/* Two users sharing a hash template must dedup to one cached entry. */
+/* A root hash crypt() does not take must leave the template empty. */
+static int test_AuthInit_unknownScheme(void)
+{
+    int ret = WS_SUCCESS;
+    struct spwd* (*savedGetspnam)(const char*);
+    char actual[256];
+
+    if (CryptTakes("$zz$abc$", 4)) {
+        Log("    Skipping test: crypt() takes $zz$.\n");
+        return WS_SUCCESS;
+    }
+
+    savedGetspnam = wsshd_getspnam_cb;
+    wsshd_getspnam_cb = stub_getspnam_unknownScheme;
+    wolfSSHD_SetCachedFakeHashForTest(NULL);
+
+    Log("    Testing scenario: wolfSSHD_AuthInit() with a root hash "
+        "crypt() does not take.");
+    wolfSSHD_AuthInit();
+
+    WMEMSET(actual, 0, sizeof(actual));
+    wolfSSHD_GetCachedFakeHashForTest(actual, sizeof(actual));
+    if (wolfSSHD_GetFakeHashGroupCountForTest() != 1 || actual[0] != '\0') {
+        Log(" FAILED: picked \"%s\".\n", actual);
+        ret = WS_FATAL_ERROR;
+    }
+    else {
+        Log(" PASSED.\n");
+    }
+
+    wolfSSHD_SetCachedFakeHashForTest(NULL);
+    wsshd_getspnam_cb = savedGetspnam;
+
+    return ret;
+}
+
+/* Two users sharing hash settings count as one group. */
 static int test_AddShadowLineToFakeHashCache_dedup(void)
 {
     int ret = WS_SUCCESS;
-    char line1[] = "alice:$6$samesalt$samedigest:19000:0:99999:7:::";
-    char line2[] = "bob:$6$samesalt$samedigest:19000:0:99999:7:::";
+    char line1[] = "alice:$6$saltone$digestone:19000:0:99999:7:::";
+    char line2[] = "bob:$6$salttwo$digesttwo:19000:0:99999:7:::";
 
     wolfSSHD_SetCachedFakeHashForTest(NULL);
 
     Log("    Testing scenario: AddShadowLineToFakeHashCache() with two "
-        "users sharing the same hash template.");
+        "users sharing hash settings.");
     AddShadowLineToFakeHashCache(line1);
     AddShadowLineToFakeHashCache(line2);
 
-    if (wolfSSHD_GetCachedFakeHashCountForTest() != 1) {
-        Log(" FAILED: duplicate hash template was cached twice.\n");
+    if (wolfSSHD_GetFakeHashGroupCountForTest() != 1) {
+        Log(" FAILED: shared hash settings were counted as two groups.\n");
         ret = WS_FATAL_ERROR;
     }
     else {
@@ -3734,8 +3790,8 @@ static int test_AddShadowLineToFakeHashCache_dedup(void)
     return ret;
 }
 
-/* Distinct hash templates must stop accumulating once the fixed-size
- * cachedFakeHashes array is full, rather than overrunning it. */
+/* Distinct hash settings must stop accumulating once the fixed-size group
+ * array is full, rather than overrunning it. */
 static int test_AddShadowLineToFakeHashCache_cap(void)
 {
     int ret = WS_SUCCESS;
@@ -3746,17 +3802,17 @@ static int test_AddShadowLineToFakeHashCache_cap(void)
     wolfSSHD_SetCachedFakeHashForTest(NULL);
 
     Log("    Testing scenario: AddShadowLineToFakeHashCache() with more "
-        "distinct hashes than the cache can hold.");
+        "distinct hash settings than the groups can hold.");
     for (i = 0; i < 20; i++) {
-        WSNPRINTF(line, sizeof(line), "user%d:$6$salt%d$digest%d:::::::",
-            i, i, i);
+        WSNPRINTF(line, sizeof(line),
+            "user%d:$6$rounds=%d$salt$digest:::::::", i, 5000 + i);
         AddShadowLineToFakeHashCache(line);
     }
 
-    count = wolfSSHD_GetCachedFakeHashCountForTest();
-    if (count <= 0 || count > 8 || count >= 20) {
-        Log(" FAILED: cache count %d did not stay within its fixed "
-            "capacity.\n", count);
+    count = wolfSSHD_GetFakeHashGroupCountForTest();
+    if (count != 8) {
+        Log(" FAILED: group count %d, expected the 8 it can hold.\n",
+            count);
         ret = WS_FATAL_ERROR;
     }
     else {
@@ -3769,13 +3825,19 @@ static int test_AddShadowLineToFakeHashCache_cap(void)
 }
 
 /* Drives ScanShadowFile() with a synthetic tmpfile() stream instead of a
- * real /etc/shadow. */
+ * real /etc/shadow, and checks the most used settings are picked. */
 static int test_ScanShadowFile_multipleEntries(void)
 {
     int ret = WS_SUCCESS;
     WFILE* f;
+    char actual[256];
 
     wolfSSHD_SetCachedFakeHashForTest(NULL);
+
+    if (!CryptTakes("$5$abc$", 3) || !CryptTakes("$6$abc$", 3)) {
+        Log("    Skipping test: crypt() lacks SHA-256 or SHA-512.\n");
+        return WS_SUCCESS;
+    }
 
     f = tmpfile();
     if (f == NULL) {
@@ -3783,25 +3845,171 @@ static int test_ScanShadowFile_multipleEntries(void)
         return WS_SUCCESS;
     }
 
-    /* GetFakeHashFromTemplate drops the real salt for plain $N$salt$hash,
-     * so templates only differ by algorithm id ($6$ vs $5$) here. */
-    fputs("alice:$6$saltA$digestA:19000:0:99999:7:::\n", f);
-    fputs("bob:$5$saltB$digestB:19000:0:99999:7:::\n", f);
-    fputs("carol:$6$saltA$digestA:19000:0:99999:7:::\n", f);
+    /* Accounts with no hash are not counted; a locked one with a hash
+     * is, so $6$ has two accounts to $5$'s one. */
+    fputs("daemon:*:19000:0:99999:7:::\n", f);
+    fputs("alice:$5$saltA$digestA:19000:0:99999:7:::\n", f);
+    fputs("nobody:!:19000:0:99999:7:::\n", f);
+    fputs("bob:!$6$saltB$digestB:19000:0:99999:7:::\n", f);
+    fputs("sys:!!:19000:0:99999:7:::\n", f);
+    fputs("carol:$6$saltCC$digestC:19000:0:99999:7:::\n", f);
     rewind(f);
 
     Log("    Testing scenario: ScanShadowFile() over a synthetic multi-user "
         "shadow stream.");
     ScanShadowFile(f);
     fclose(f);
+    SelectFakeHash();
 
-    if (wolfSSHD_GetCachedFakeHashCountForTest() != 2) {
-        Log(" FAILED: expected 2 cached templates, got %d.\n",
-            wolfSSHD_GetCachedFakeHashCountForTest());
+    WMEMSET(actual, 0, sizeof(actual));
+    wolfSSHD_GetCachedFakeHashForTest(actual, sizeof(actual));
+    if (wolfSSHD_GetFakeHashGroupCountForTest() != 2) {
+        Log(" FAILED: expected 2 hash groups, got %d.\n",
+            wolfSSHD_GetFakeHashGroupCountForTest());
+        ret = WS_FATAL_ERROR;
+    }
+    else if (WSTRCMP(actual, "!$6$.....$") != 0) {
+        Log(" FAILED: picked \"%s\", not the $6$ template.\n", actual);
         ret = WS_FATAL_ERROR;
     }
     else {
         Log(" PASSED.\n");
+    }
+
+    wolfSSHD_SetCachedFakeHashForTest(NULL);
+
+    return ret;
+}
+
+/* Equal counts go to the settings seen first, and settings crypt() does
+ * not take are passed over for the next most used. */
+static int test_SelectFakeHash_tieAndUnusable(void)
+{
+    int ret = WS_SUCCESS;
+    char line1[] = "alice:$5$saltA$digestA:::::::";
+    char line2[] = "bob:$6$saltB$digestB:::::::";
+    char line3[] = "carol:$zz$saltC$digestC:::::::";
+    char line4[] = "dave:$zz$saltD$digestD:::::::";
+    char line5[] = "erin:$zz$saltE$digestE:::::::";
+    char actual[256];
+
+    if (!CryptTakes("$5$abc$", 3) || !CryptTakes("$6$abc$", 3)) {
+        Log("    Skipping test: crypt() lacks SHA-256 or SHA-512.\n");
+        return WS_SUCCESS;
+    }
+
+    wolfSSHD_SetCachedFakeHashForTest(NULL);
+    Log("    Testing scenario: SelectFakeHash() with a tie.");
+    AddShadowLineToFakeHashCache(line1);
+    AddShadowLineToFakeHashCache(line2);
+    SelectFakeHash();
+    WMEMSET(actual, 0, sizeof(actual));
+    wolfSSHD_GetCachedFakeHashForTest(actual, sizeof(actual));
+    if (WSTRCMP(actual, "!$5$.....$") != 0) {
+        Log(" FAILED: picked \"%s\", not the first seen.\n", actual);
+        ret = WS_FATAL_ERROR;
+    }
+    else {
+        Log(" PASSED.\n");
+    }
+
+    if (ret == WS_SUCCESS) {
+        Log("    Testing scenario: SelectFakeHash() with the most used "
+            "settings unknown to crypt().");
+        AddShadowLineToFakeHashCache(line3);
+        AddShadowLineToFakeHashCache(line4);
+        AddShadowLineToFakeHashCache(line5);
+        SelectFakeHash();
+        WMEMSET(actual, 0, sizeof(actual));
+        wolfSSHD_GetCachedFakeHashForTest(actual, sizeof(actual));
+        if (WSTRCMP(actual, "!$5$.....$") != 0) {
+            Log(" FAILED: picked \"%s\", not the next most used.\n", actual);
+            ret = WS_FATAL_ERROR;
+        }
+        else {
+            Log(" PASSED.\n");
+        }
+    }
+
+    wolfSSHD_SetCachedFakeHashForTest(NULL);
+
+    return ret;
+}
+
+/* A yescrypt account must give a template crypt() takes. A made-up salt
+ * of the wrong length once made crypt() reject it, and the check for a
+ * missing user fell back to a much cheaper hash. */
+static int test_SelectFakeHash_yescrypt(void)
+{
+    int ret = WS_SUCCESS;
+    char line[] = "alice:$y$j9T$MEylQjsvZvaS7.Sms/LUq0$"
+                  "KtOfa.VfHpDrcnj.G8ltLcn2YZokWC/zHzdH2s4mjw8:::::::";
+    char actual[256];
+
+    if (!CryptTakes("$y$j9T$MEylQjsvZvaS7.Sms/LUq0$", 7)) {
+        Log("    Skipping test: crypt() lacks yescrypt.\n");
+        return WS_SUCCESS;
+    }
+
+    wolfSSHD_SetCachedFakeHashForTest(NULL);
+    Log("    Testing scenario: SelectFakeHash() with a yescrypt account.");
+    AddShadowLineToFakeHashCache(line);
+    SelectFakeHash();
+    WMEMSET(actual, 0, sizeof(actual));
+    wolfSSHD_GetCachedFakeHashForTest(actual, sizeof(actual));
+    if (WSTRCMP(actual, "!$y$j9T$......................$") != 0) {
+        Log(" FAILED: picked \"%s\".\n", actual);
+        ret = WS_FATAL_ERROR;
+    }
+    else {
+        Log(" PASSED.\n");
+    }
+
+    wolfSSHD_SetCachedFakeHashForTest(NULL);
+
+    return ret;
+}
+
+/* A salt length crypt() rejects must not cost its group the template of
+ * another account, wherever it comes in the file. */
+static int test_SelectFakeHash_unusableSalt(void)
+{
+    int ret = WS_SUCCESS;
+    static const char* const order[] = { "bgg", "gbg", "ggb", "bbg", "gbb" };
+    const char* c;
+    char line[64];
+    char actual[256];
+    size_t i;
+
+    if (!CryptTakes("$y$j9T$MEylQjsvZvaS7.Sms/LUq0$", 7) ||
+            !CryptTakes("$6$abc$", 3) || CryptTakes("$y$j9T$.....$", 7)) {
+        Log("    Skipping test: crypt() lacks yescrypt or SHA-512, or takes "
+            "a short yescrypt salt.\n");
+        return WS_SUCCESS;
+    }
+
+    for (i = 0; i < sizeof(order) / sizeof(order[0]) && ret == WS_SUCCESS;
+            i++) {
+        wolfSSHD_SetCachedFakeHashForTest(NULL);
+        Log("    Testing scenario: good and bad yescrypt salts, order %s.",
+            order[i]);
+        WSNPRINTF(line, sizeof(line), "alice:$6$saltA$digest:::::::");
+        AddShadowLineToFakeHashCache(line);
+        for (c = order[i]; *c != '\0'; c++) {
+            WSNPRINTF(line, sizeof(line), "bob:$y$j9T$%s$digest:::::::",
+                (*c == 'g') ? "MEylQjsvZvaS7.Sms/LUq0" : "abcde");
+            AddShadowLineToFakeHashCache(line);
+        }
+        SelectFakeHash();
+        WMEMSET(actual, 0, sizeof(actual));
+        wolfSSHD_GetCachedFakeHashForTest(actual, sizeof(actual));
+        if (WSTRCMP(actual, "!$y$j9T$......................$") != 0) {
+            Log(" FAILED: picked \"%s\".\n", actual);
+            ret = WS_FATAL_ERROR;
+        }
+        else {
+            Log(" PASSED.\n");
+        }
     }
 
     wolfSSHD_SetCachedFakeHashForTest(NULL);
@@ -3837,9 +4045,9 @@ static int test_ScanShadowFile_truncatedLine(void)
     ScanShadowFile(f);
     fclose(f);
 
-    if (wolfSSHD_GetCachedFakeHashCountForTest() != 1) {
-        Log(" FAILED: expected 1 cached template after the overlong line, "
-            "got %d.\n", wolfSSHD_GetCachedFakeHashCountForTest());
+    if (wolfSSHD_GetFakeHashGroupCountForTest() != 1) {
+        Log(" FAILED: expected 1 hash group after the overlong line, "
+            "got %d.\n", wolfSSHD_GetFakeHashGroupCountForTest());
         ret = WS_FATAL_ERROR;
     }
     else {
@@ -9165,6 +9373,7 @@ const TEST_CASE testCases[] = {
 #ifdef WOLFSSHD_HAVE_SHADOW
     TEST_DECL(test_GetFakeHashFromTemplate),
     TEST_DECL(test_CachedFakeHashConsumption),
+    TEST_DECL(test_CachedFakeHashSetting),
     TEST_DECL(test_CheckPasswordUnix_failClosed),
     TEST_DECL(test_CheckPasswordUnix_shadowLookupSucceeds),
     TEST_DECL(test_CheckPasswordUnix_unknownUser),
@@ -9174,9 +9383,13 @@ const TEST_CASE testCases[] = {
     TEST_DECL(test_AuthInit),
     TEST_DECL(test_AuthInit_degradedMode),
     TEST_DECL(test_AuthInit_nullPasswordField),
+    TEST_DECL(test_AuthInit_unknownScheme),
     TEST_DECL(test_AddShadowLineToFakeHashCache_dedup),
     TEST_DECL(test_AddShadowLineToFakeHashCache_cap),
     TEST_DECL(test_ScanShadowFile_multipleEntries),
+    TEST_DECL(test_SelectFakeHash_tieAndUnusable),
+    TEST_DECL(test_SelectFakeHash_yescrypt),
+    TEST_DECL(test_SelectFakeHash_unusableSalt),
     TEST_DECL(test_ScanShadowFile_truncatedLine),
 #endif
     TEST_DECL(test_DefaultUserAuth_OOBRead),
