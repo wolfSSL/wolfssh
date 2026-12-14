@@ -25425,15 +25425,17 @@ int SendChannelEof(WOLFSSH* ssh, word32 peerChannelId)
     }
 
     if (ret == WS_SUCCESS) {
-        ret = wolfSSH_SendPacket(ssh);
+        ret = SendPacketFlush(ssh);
         /* Committed once bundled, so a retry queues no second EOF. Unless
          * the send discarded the buffer and took the EOF with it, which only
-         * an emptied buffer tells us apart -- and that reading is knowingly
-         * imprecise: a flush that sent the EOF and then failed on a later
-         * packet empties the buffer too, and leaves this clear. */
+         * an emptied buffer tells us apart. */
         if (ret != WS_SOCKET_ERROR_E || wolfSSH_OutputPending(ssh))
             channel->eofTxd = 1;
     }
+
+    /* After the latch: the callback can reenter and send. */
+    if (ret == WS_SUCCESS)
+        ret = HighwaterCheck(ssh, WOLFSSH_HWSIDE_TRANSMIT);
 
     WLOG(WS_LOG_DEBUG, "Leaving SendChannelEof(), ret = %d", ret);
     return ret;
@@ -25597,12 +25599,15 @@ int SendChannelClose(WOLFSSH* ssh, word32 peerChannelId)
     }
 
     if (ret == WS_SUCCESS) {
-        ret = wolfSSH_SendPacket(ssh);
+        ret = SendPacketFlush(ssh);
         /* Same terms as SendChannelEof(). A closeTxd for a close that never
          * left makes wolfSSH_shutdown() skip the teardown. */
         if (ret != WS_SOCKET_ERROR_E || wolfSSH_OutputPending(ssh))
             channel->closeTxd = 1;
     }
+
+    if (ret == WS_SUCCESS)
+        ret = HighwaterCheck(ssh, WOLFSSH_HWSIDE_TRANSMIT);
 
     WLOG(WS_LOG_DEBUG, "Leaving SendChannelClose(), ret = %d", ret);
     return ret;

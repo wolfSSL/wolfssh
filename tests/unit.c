@@ -13062,6 +13062,83 @@ done:
 #endif /* NO_WOLFSSH_CLIENT */
 
 
+#ifndef NO_WOLFSSH_CLIENT
+typedef struct HwLatchCtx {
+    WOLFSSH_CHANNEL* ch;
+    int calls;
+    int eofTxd;
+    int closeTxd;
+} HwLatchCtx;
+
+static int HwLatchCb(byte side, void* ctx)
+{
+    HwLatchCtx* hc = (HwLatchCtx*)ctx;
+
+    (void)side;
+    hc->calls++;
+    hc->eofTxd = hc->ch->eofTxd;
+    hc->closeTxd = hc->ch->closeTxd;
+    return WS_SUCCESS;
+}
+
+/* The highwater callback can reenter and send, so it must see the EOF and
+ * the close already latched, or a resend would queue a second one. */
+static int test_SendChannelEofLatchBeforeHighwater(void)
+{
+    WOLFSSH_CTX*     ctx = NULL;
+    WOLFSSH*         ssh = NULL;
+    WOLFSSH_CHANNEL* ch  = NULL;
+    HwLatchCtx       hc;
+    int              result = 0;
+    int              ret;
+
+    WMEMSET(&hc, 0, sizeof(hc));
+
+    ctx = wolfSSH_CTX_new(WOLFSSH_ENDPOINT_CLIENT, NULL);
+    if (ctx == NULL)
+        return -1796;
+    wolfSSH_SetIOSend(ctx, DiscardIoSend);
+    /* Any packet sent crosses a one-byte mark. */
+    wolfSSH_SetHighwaterCb(ctx, 1, HwLatchCb);
+
+    ssh = wolfSSH_new(ctx);
+    if (ssh == NULL) { result = -1797; goto done; }
+    ssh->connectState = CONNECT_SERVER_USERAUTH_ACCEPT_DONE;
+    wolfSSH_SetHighwaterCtx(ssh, &hc);
+
+    ch = ChannelNew(ssh, ID_CHANTYPE_SESSION,
+                    DEFAULT_WINDOW_SZ, DEFAULT_MAX_PACKET_SZ);
+    if (ch == NULL) { result = -1798; goto done; }
+    if (ChannelAppend(ssh, ch) != WS_SUCCESS) {
+        ChannelDelete(ch, ssh->ctx->heap);
+        result = -1799;
+        goto done;
+    }
+    ch->openConfirmed = 1;
+    hc.ch = ch;
+
+    ret = wolfSSH_ChannelSendEof(ch);
+    if (ret != WS_SUCCESS || hc.calls != 1 || !hc.eofTxd) {
+        result = -1789;
+        goto done;
+    }
+
+    /* A fresh key epoch, so the mark fires again for the close. */
+    ssh->highwaterFlag = 0;
+    ret = SendChannelClose(ssh, ch->peerChannel);
+    if (ret != WS_SUCCESS || hc.calls != 2 || !hc.closeTxd) {
+        result = -1807;
+        goto done;
+    }
+
+done:
+    wolfSSH_free(ssh);
+    wolfSSH_CTX_free(ctx);
+    return result;
+}
+#endif /* NO_WOLFSSH_CLIENT */
+
+
 #ifndef NO_WOLFSSH_SERVER
 static int    s_eofCbCalls   = 0;
 static word32 s_eofCbChannel = 0;
@@ -33451,6 +33528,13 @@ int wolfSSH_UnitTest(int argc, char** argv)
 #ifndef NO_WOLFSSH_CLIENT
     unitResult = test_SendChannelEofConnReset();
     printf("SendChannelEofConnReset: %s\n",
+           (unitResult == 0 ? "SUCCESS" : "FAILED"));
+    testResult = testResult || unitResult;
+#endif /* NO_WOLFSSH_CLIENT */
+
+#ifndef NO_WOLFSSH_CLIENT
+    unitResult = test_SendChannelEofLatchBeforeHighwater();
+    printf("SendChannelEofLatchBeforeHighwater: %s\n",
            (unitResult == 0 ? "SUCCESS" : "FAILED"));
     testResult = testResult || unitResult;
 #endif /* NO_WOLFSSH_CLIENT */
