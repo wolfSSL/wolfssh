@@ -453,6 +453,15 @@ static int CheckAuthKeysLine(char* line, word32 lineSz, const byte* key,
     return ret;
 }
 
+#if defined(WOLFSSH_HAVE_LIBCRYPT) || defined(WOLFSSH_HAVE_LIBLOGIN)
+#ifdef HAVE_CRYPT_R
+    /* the result lives in data, which the caller wipes */
+    #define WSSHD_CRYPT(in, salt, data) crypt_r((in), (salt), (data))
+#else
+    #define WSSHD_CRYPT(in, salt, data) crypt((in), (salt))
+#endif
+#endif
+
 #ifdef HAVE_SHADOW
 /* Shared sizing for the dummy-hash buffers used to equalize crypt() timing
  * across real and fake password checks. Also used in CheckPasswordUnix to
@@ -463,94 +472,198 @@ static int CheckAuthKeysLine(char* line, word32 lineSz, const byte* key,
  * followed by a 22-byte base64-like salt, before the 31-byte digest. */
 #define WSSHD_BCRYPT_PREFIX_LEN 7
 #define WSSHD_BCRYPT_SALT_LEN   22
-/* Must be at least WSSHD_BCRYPT_SALT_LEN characters; indexed modulo its own
- * length below so a mismatch can't read out of bounds. */
-#define WSSHD_DUMMY_SALT_ALPHABET "ABCDEFGHIJKLMNOPQRSTUV"
 
-#define WSSHD_MAX_FAKE_HASHES 8
+/* Distinct hash settings counted while scanning the shadow file. */
+#define WSSHD_MAX_HASH_GROUPS 8
 /* Oversized vs. real /etc/shadow lines so ordinary entries aren't truncated. */
 #define WSSHD_SHADOW_LINE_SZ 512
 /* Scratch buffer for draining an over-length line's remainder. */
 #define WSSHD_SHADOW_DUMP_SZ 256
+
+typedef struct WSSHD_HASH_GROUP {
+    char tmpl[WSSHD_FAKE_HASH_SZ]; /* from GetFakeHashFromTemplate() */
+    word32 paramsSz;               /* settings bytes before the salt */
+    word32 count;                  /* accounts using these settings */
+    byte checked;                  /* crypt() has been tried on tmpl */
+    byte usable;                   /* crypt() takes tmpl */
+} WSSHD_HASH_GROUP;
+
 /* No lock needed: wolfsshd forks a fresh process per connection, so each
  * process's copy is written once by AuthInit() before any auth attempt. */
-static char cachedFakeHashes[WSSHD_MAX_FAKE_HASHES][WSSHD_FAKE_HASH_SZ] = {{0}};
-static int numCachedFakeHashes = 0;
+static WSSHD_HASH_GROUP hashGroups[WSSHD_MAX_HASH_GROUPS];
+static int numHashGroups = 0;
+/* The template a missing user or a hashless account is checked against;
+ * empty when none is usable. */
+static char cachedFakeHash[WSSHD_FAKE_HASH_SZ] = {0};
 
+/* Writes "!" and the settings part of the crypt hash tmpl into out, with
+ * the digest dropped and each salt character replaced by '.'. The salt keeps
+ * its length, so crypt() takes it and costs what the real hash does, and no
+ * byte of the real salt is kept. Returns the length of the settings before
+ * the salt, or 0 when tmpl gives no template, leaving out as "!". */
 #ifdef WOLFSSHD_UNIT_TEST
-void GetFakeHashFromTemplate(const char* tmpl, char* out, word32 outSz)
+word32 GetFakeHashFromTemplate(const char* tmpl, char* out, word32 outSz)
 #else
-static void GetFakeHashFromTemplate(const char* tmpl, char* out, word32 outSz)
+static word32 GetFakeHashFromTemplate(const char* tmpl, char* out,
+        word32 outSz)
 #endif
 {
     word32 i;
-    word32 dollarCount = 0;
-    word32 lastDollarIdx = 0;
+    word32 tmplSz;
+    word32 saltStart = 0;
+    word32 saltEnd = 0;
+    word32 setSz = 0;
 
-    if (tmpl == NULL || out == NULL || outSz < 3) return;
+    if (tmpl == NULL || out == NULL || outSz < 3) return 0;
 
     /* Output will always be considered a "locked" account by prefixing '!' */
     out[0] = '!';
+    out[1] = '\0';
 
-    /* If it doesn't look like a modular crypt format, leave just "!" so
-     * CheckPasswordHashUnix's storedSz > 1 check is false and it falls
-     * through to the fixed-cost fakeHashSHA512 salt instead of reusing
-     * a bare "*" that fails crypt() immediately and skips that cost. */
     if (tmpl[0] != '$') {
-        out[1] = '\0';
+        return 0;
+    }
+    tmplSz = (word32)XSTRLEN(tmpl);
+
+    if (XSTRNCMP(tmpl, "$2", 2) == 0) {
+        /* bcrypt: the salt runs straight into the digest, with no '$'.
+         * Legacy "$2$NN$" has no variant letter, so its prefix is 1 byte
+         * shorter than "$2a$NN$" etc. */
+        saltStart = (tmpl[2] == '$') ?
+                WSSHD_BCRYPT_PREFIX_LEN - 1 : WSSHD_BCRYPT_PREFIX_LEN;
+        saltEnd = saltStart + WSSHD_BCRYPT_SALT_LEN;
+        if (saltEnd > tmplSz) {
+            return 0;
+        }
+        setSz = saltEnd;
+    }
+    else {
+        /* Others (MD5, SHA-256, SHA-512, yescrypt, etc.): the settings end
+         * at the last '$', and the salt is the field before it, after any
+         * cost field: "$6$rounds=5000$salt$digest". The salt can be empty. */
+        for (i = 0; i < tmplSz; i++) {
+            if (tmpl[i] == '$') {
+                setSz = i + 1;
+            }
+        }
+        saltEnd = setSz - 1;
+        /* SunMD5 may end its salt with "$$". */
+        if (saltEnd > 0 && tmpl[saltEnd - 1] == '$' &&
+                XSTRNCMP(tmpl, "$md5", 4) == 0) {
+            saltEnd--;
+        }
+        saltStart = saltEnd;
+        while (saltStart > 0 && tmpl[saltStart - 1] != '$') {
+            saltStart--;
+        }
+        /* Need "$id$" before the salt. */
+        if (saltStart < 2) {
+            return 0;
+        }
+    }
+
+    if (setSz + 1 >= outSz) {
+        return 0;
+    }
+    for (i = 0; i < setSz; i++) {
+        out[i + 1] = (i >= saltStart && i < saltEnd) ? '.' : tmpl[i];
+    }
+    out[setSz + 1] = '\0';
+
+    return saltStart;
+}
+
+/* Returns 1 when crypt() takes the settings string as a salt for its own
+ * scheme. paramsSz is the length of the settings before the salt. */
+static int FakeHashUsable(const char* settings, word32 paramsSz)
+{
+#if defined(WOLFSSH_HAVE_LIBCRYPT) || defined(WOLFSSH_HAVE_LIBLOGIN)
+    int ok = 0;
+    const char* res;
+#ifdef HAVE_CRYPT_R
+    struct crypt_data* data;
+
+    data = (struct crypt_data*)WMALLOC(sizeof(*data), NULL, DYNTYPE_SSHD);
+    if (data == NULL) {
+        return 0;
+    }
+    WMEMSET(data, 0, sizeof(*data));
+#else
+    void* data = NULL;
+#endif
+
+    /* An empty password, so there is nothing to wipe. A rejected salt
+     * gives NULL or a "*" string, and a libc that does not know the
+     * scheme may hash with DES, which keeps two characters of it. */
+    res = WSSHD_CRYPT("", settings, data);
+    if (res != NULL && XSTRNCMP(res, settings, paramsSz) == 0) {
+        ok = 1;
+    }
+#ifdef HAVE_CRYPT_R
+    WFREE(data, NULL, DYNTYPE_SSHD);
+#else
+    WOLFSSH_UNUSED(data);
+#endif
+    return ok;
+#else
+    /* No crypt() here, so nothing checks a password against the template. */
+    WOLFSSH_UNUSED(settings);
+    WOLFSSH_UNUSED(paramsSz);
+    return 1;
+#endif
+}
+
+/* FakeHashUsable() for a group's template, calling crypt() once for each. */
+static int HashGroupUsable(WSSHD_HASH_GROUP* group)
+{
+    if (!group->checked) {
+        group->usable = (byte)FakeHashUsable(group->tmpl + 1,
+                group->paramsSz);
+        group->checked = 1;
+    }
+    return group->usable;
+}
+
+/* Counts the account whose shadow hash field is hash against its settings
+ * group. A locked account keeps its hash behind a '!', and its check still
+ * pays that hash's cost, so it counts. crypt() may take one salt length and
+ * not another, so a template it rejects gives way to a different one. */
+static void TallyFakeHash(const char* hash)
+{
+    char tmpl[WSSHD_FAKE_HASH_SZ];
+    word32 paramsSz;
+    int i;
+
+    if (hash[0] == '!') {
+        hash++;
+    }
+    WMEMSET(tmpl, 0, sizeof(tmpl));
+    paramsSz = GetFakeHashFromTemplate(hash, tmpl, sizeof(tmpl));
+    if (paramsSz == 0) {
         return;
     }
 
-    if (XSTRNCMP(tmpl, "$2", 2) == 0) {
-        /* bcrypt: copy only prefix+salt, excluding the digest. Legacy
-         * "$2$NN$" has no variant letter, so its prefix is 1 byte shorter
-         * than "$2a$NN$" etc. */
-        word32 prefixLen = (tmpl[2] == '$') ?
-                WSSHD_BCRYPT_PREFIX_LEN - 1 : WSSHD_BCRYPT_PREFIX_LEN;
-        word32 saltEnd = prefixLen + WSSHD_BCRYPT_SALT_LEN;
-        word32 copyLen = (saltEnd < outSz - 1) ? saltEnd : (outSz - 2);
-        word32 tmplLen = (word32)XSTRLEN(tmpl);
-
-        if (copyLen > tmplLen) {
-            copyLen = tmplLen;
-        }
-
-        XMEMCPY(out + 1, tmpl, copyLen);
-        out[1 + copyLen] = '\0';
-        for (i = prefixLen; i < copyLen; i++) {
-            /* Overwrite with a dummy alphanumeric salt */
-            out[i + 1] = WSSHD_DUMMY_SALT_ALPHABET[
-                    (i - prefixLen) % (sizeof(WSSHD_DUMMY_SALT_ALPHABET) - 1)];
+    for (i = 0; i < numHashGroups; i++) {
+        if (hashGroups[i].paramsSz == paramsSz &&
+                WMEMCMP(hashGroups[i].tmpl + 1, tmpl + 1, paramsSz) == 0) {
+            hashGroups[i].count++;
+            if (WSTRCMP(hashGroups[i].tmpl, tmpl) != 0 &&
+                    !HashGroupUsable(&hashGroups[i])) {
+                WMEMCPY(hashGroups[i].tmpl, tmpl, sizeof(tmpl));
+                hashGroups[i].checked = 0;
+            }
+            return;
         }
     }
-    else {
-        word32 prevDollarIdx = 0;
-        /* Others (MD5, SHA-256, SHA-512, yescrypt, etc.): salt ends at the
-         * last '$' before the digest. yescrypt's non-standard encoding may
-         * yield dollarCount < 3, producing '!*', which causes
-         * CheckPasswordHashUnix to fall back to the fixed-cost SHA-512 salt. */
-        for (i = 0; tmpl[i] != '\0'; i++) {
-            if (tmpl[i] == '$') {
-                dollarCount++;
-                prevDollarIdx = lastDollarIdx;
-                lastDollarIdx = i;
-            }
-        }
-
-        /* e.g., $6$rounds=5000$salt$hash -> prevDollarIdx is before 'salt' */
-        if (dollarCount >= 3 && prevDollarIdx + 2 < outSz) {
-            XMEMCPY(out + 1, tmpl, prevDollarIdx + 1);
-            out[prevDollarIdx + 2] = '\0';
-            XSTRNCAT(out, "wolfSSHFakeSalt$", outSz - XSTRLEN(out) - 1);
-        }
-        else {
-            XSTRNCPY(out + 1, "*", outSz - 1);
-        }
+    if (numHashGroups < WSSHD_MAX_HASH_GROUPS) {
+        WMEMCPY(hashGroups[numHashGroups].tmpl, tmpl, sizeof(tmpl));
+        hashGroups[numHashGroups].paramsSz = paramsSz;
+        hashGroups[numHashGroups].count = 1;
+        numHashGroups++;
     }
 }
 
-/* Parses a "user:hash:..." shadow line and adds its fake-hash template to
- * cachedFakeHashes, deduplicated and capped at WSSHD_MAX_FAKE_HASHES.
+/* Parses a "user:hash:..." shadow line and counts its hash settings.
  * Mutates 'line' in place. Exposed unconditionally so unit tests can drive
  * it with synthetic lines. */
 #ifdef WOLFSSHD_UNIT_TEST
@@ -559,44 +672,20 @@ void AddShadowLineToFakeHashCache(char* line)
 static void AddShadowLineToFakeHashCache(char* line)
 #endif
 {
-    char tmpl[WSSHD_FAKE_HASH_SZ];
     char* colon1;
     char* colon2;
-    int duplicate;
-    int i;
-
-    if (numCachedFakeHashes >= WSSHD_MAX_FAKE_HASHES) {
-        return;
-    }
 
     colon1 = WSTRCHR(line, ':');
     if (colon1 != NULL) {
         colon2 = WSTRCHR(colon1 + 1, ':');
         if (colon2 != NULL) {
             *colon2 = '\0';
-            GetFakeHashFromTemplate(colon1 + 1, tmpl, sizeof(tmpl));
-
-            if (tmpl[0] != '\0' && tmpl[1] != '\0' && tmpl[1] != '*') {
-                duplicate = 0;
-                for (i = 0; i < numCachedFakeHashes; i++) {
-                    if (XSTRNCMP(cachedFakeHashes[i], tmpl, sizeof(tmpl)) == 0) {
-                        duplicate = 1;
-                        break;
-                    }
-                }
-                if (!duplicate) {
-                    XSTRNCPY(cachedFakeHashes[numCachedFakeHashes], tmpl,
-                        sizeof(cachedFakeHashes[0]));
-                    cachedFakeHashes[numCachedFakeHashes][
-                        sizeof(cachedFakeHashes[0]) - 1] = '\0';
-                    numCachedFakeHashes++;
-                }
-            }
+            TallyFakeHash(colon1 + 1);
         }
     }
 }
 
-/* Reads an already-open shadow file line by line into the fake-hash cache.
+/* Reads an already-open shadow file line by line into the hash groups.
  * Exposed unconditionally so unit tests can drive it with a synthetic
  * stream instead of a real /etc/shadow. */
 #ifdef WOLFSSHD_UNIT_TEST
@@ -607,8 +696,7 @@ static void ScanShadowFile(WFILE* f)
 {
     char line[WSSHD_SHADOW_LINE_SZ];
 
-    while (WFGETS(line, sizeof(line), f) != NULL &&
-            numCachedFakeHashes < WSSHD_MAX_FAKE_HASHES) {
+    while (WFGETS(line, sizeof(line), f) != NULL) {
         /* If the line was truncated (no newline found), consume the remainder */
         if (WSTRCHR(line, '\n') == NULL) {
             char dump[WSSHD_SHADOW_DUMP_SZ];
@@ -621,8 +709,52 @@ static void ScanShadowFile(WFILE* f)
         AddShadowLineToFakeHashCache(line);
         WS_FORCEZERO(line, sizeof(line));
     }
-    /* the read that ends the loop on a full cache still fills line */
+    /* a failed read may leave part of a line behind */
     WS_FORCEZERO(line, sizeof(line));
+}
+
+/* Sets cachedFakeHash to the template of the hash settings the most
+ * accounts use, a tie going to the group seen first, so checking a missing
+ * user costs what checking a typical account does. Settings crypt() does
+ * not take are passed over. */
+WOLFSSHD_STATIC void SelectFakeHash(void)
+{
+    byte tried[WSSHD_MAX_HASH_GROUPS];
+    int best;
+    int i;
+    int n;
+
+    WMEMSET(tried, 0, sizeof(tried));
+    cachedFakeHash[0] = '\0';
+
+    for (n = 0; n < numHashGroups && cachedFakeHash[0] == '\0'; n++) {
+        best = -1;
+        for (i = 0; i < numHashGroups; i++) {
+            if (!tried[i] && (best < 0 ||
+                    hashGroups[i].count > hashGroups[best].count)) {
+                best = i;
+            }
+        }
+        if (best < 0) {
+            break;
+        }
+        tried[best] = 1;
+
+        if (HashGroupUsable(&hashGroups[best])) {
+            XMEMCPY(cachedFakeHash, hashGroups[best].tmpl,
+                    sizeof(cachedFakeHash));
+            wolfSSH_Log(WS_LOG_INFO,
+                "[SSHD] Missing users are checked against %.*s hashes, "
+                "used by %u accounts", (int)hashGroups[best].paramsSz,
+                hashGroups[best].tmpl + 1, hashGroups[best].count);
+        }
+        else {
+            wolfSSH_Log(WS_LOG_INFO,
+                "[SSHD] crypt() does not take %.*s hashes, passing over "
+                "them", (int)hashGroups[best].paramsSz,
+                hashGroups[best].tmpl + 1);
+        }
+    }
 }
 
 #ifndef WOLFSSH_USE_PAM
@@ -663,39 +795,33 @@ static int IsShadowExpired(const struct spwd* sp, long today)
 #endif /* !WOLFSSH_USE_PAM */
 
 #ifdef WOLFSSHD_UNIT_TEST
-/* Test-only hook to seed cachedFakeHash without a real shadow file entry. */
+/* Test-only hook to seed cachedFakeHash without a real shadow file entry.
+ * NULL also clears the hash groups. */
 void wolfSSHD_SetCachedFakeHashForTest(const char* tmpl)
 {
     if (tmpl == NULL) {
-        cachedFakeHashes[0][0] = '\0';
-        numCachedFakeHashes = 0;
+        cachedFakeHash[0] = '\0';
+        WMEMSET(hashGroups, 0, sizeof(hashGroups));
+        numHashGroups = 0;
     }
     else {
-        XSTRNCPY(cachedFakeHashes[0], tmpl, sizeof(cachedFakeHashes[0]));
-        cachedFakeHashes[0][sizeof(cachedFakeHashes[0]) - 1] = '\0';
-        numCachedFakeHashes = 1;
+        XSTRNCPY(cachedFakeHash, tmpl, sizeof(cachedFakeHash));
+        cachedFakeHash[sizeof(cachedFakeHash) - 1] = '\0';
     }
 }
 
-/* Test-only accessor so tests can verify wolfSSHD_AuthInit() actually
- * populated cachedFakeHash from a real shadow entry. */
+/* Test-only accessor so tests can verify which template was selected. */
 void wolfSSHD_GetCachedFakeHashForTest(char* out, word32 outSz)
 {
     if (out == NULL || outSz == 0) return;
-    if (numCachedFakeHashes > 0) {
-        XSTRNCPY(out, cachedFakeHashes[0], outSz);
-        out[outSz - 1] = '\0';
-    }
-    else {
-        out[0] = '\0';
-    }
+    XSTRNCPY(out, cachedFakeHash, outSz);
+    out[outSz - 1] = '\0';
 }
 
-/* Test-only accessor for the number of cached fake hashes, so tests can
- * verify AddShadowLineToFakeHashCache()'s dedup and cap behavior. */
-int wolfSSHD_GetCachedFakeHashCountForTest(void)
+/* Test-only accessor for the number of hash groups counted. */
+int wolfSSHD_GetFakeHashGroupCountForTest(void)
 {
-    return numCachedFakeHashes;
+    return numHashGroups;
 }
 #endif /* WOLFSSHD_UNIT_TEST */
 #endif /* HAVE_SHADOW */
@@ -734,7 +860,6 @@ static void InitFailDelaySecret(void)
 void wolfSSHD_AuthInit(void)
 {
 #ifdef HAVE_SHADOW
-    char tmpl[WSSHD_FAKE_HASH_SZ];
     struct spwd* rootShadow;
     WSSHD_SPWD rootStore;
 
@@ -752,21 +877,16 @@ void wolfSSHD_AuthInit(void)
     }
 #endif
 
-    if (numCachedFakeHashes == 0) {
+    if (numHashGroups == 0) {
         rootShadow = AuthGetSpnam("root", &rootStore);
         if (rootShadow != NULL && rootShadow->sp_pwdp != NULL) {
-            GetFakeHashFromTemplate(rootShadow->sp_pwdp, tmpl, sizeof(tmpl));
-            if (tmpl[0] != '\0' && tmpl[1] != '\0' && tmpl[1] != '*') {
-                XSTRNCPY(cachedFakeHashes[0], tmpl, sizeof(cachedFakeHashes[0]));
-                cachedFakeHashes[0][sizeof(cachedFakeHashes[0]) - 1] = '\0';
-                numCachedFakeHashes = 1;
-            }
-            WS_FORCEZERO(tmpl, sizeof(tmpl));
+            TallyFakeHash(rootShadow->sp_pwdp);
         }
         WS_FORCEZERO(&rootStore, sizeof(rootStore));
     }
 
-    if (numCachedFakeHashes == 0) {
+    SelectFakeHash();
+    if (cachedFakeHash[0] == '\0') {
         wolfSSH_Log(WS_LOG_ERROR,
             "[SSHD] Error getting root password info");
         wolfSSH_Log(WS_LOG_ERROR,
@@ -852,14 +972,17 @@ static int ExtractSalt(char* hash, char** salt, int saltSz)
 #endif
 
 #if defined(WOLFSSH_HAVE_LIBCRYPT) || defined(WOLFSSH_HAVE_LIBLOGIN)
-#ifdef HAVE_CRYPT_R
-    /* the result lives in data, which the caller wipes */
-    #define WSSHD_CRYPT(in, salt, data) crypt_r((in), (salt), (data))
-#else
-    #define WSSHD_CRYPT(in, salt, data) crypt((in), (salt))
-#endif
-
 #ifdef WOLFSSHD_UNIT_TEST
+/* The setting CheckPasswordHashUnix() last gave crypt(). */
+static char lastCryptSetting[256];
+
+void wolfSSHD_GetLastCryptSettingForTest(char* out, word32 outSz)
+{
+    if (out == NULL || outSz == 0) return;
+    XSTRNCPY(out, lastCryptSetting, outSz);
+    out[outSz - 1] = '\0';
+}
+
 int CheckPasswordHashUnix(const char* input, const char* stored)
 #else
 static int CheckPasswordHashUnix(const char* input, const char* stored)
@@ -930,10 +1053,8 @@ static int CheckPasswordHashUnix(const char* input, const char* stored)
 #ifdef HAVE_SHADOW
             /* Prefer the cached system hash (populated by AuthInit from
              * shadow file) so the work factor matches the real system. */
-            else if (numCachedFakeHashes > 0 &&
-                     cachedFakeHashes[0][0] == '!' &&
-                     cachedFakeHashes[0][1] == '$') {
-                salt = cachedFakeHashes[0] + 1;
+            else if (cachedFakeHash[0] == '!' && cachedFakeHash[1] == '$') {
+                salt = cachedFakeHash + 1;
             }
 #endif
             else {
@@ -954,6 +1075,11 @@ static int CheckPasswordHashUnix(const char* input, const char* stored)
                 hashedInput = WSSHD_CRYPT(input, salt, cryptData);
             }
         }
+
+    #ifdef WOLFSSHD_UNIT_TEST
+        XSTRNCPY(lastCryptSetting, salt, sizeof(lastCryptSetting));
+        lastCryptSetting[sizeof(lastCryptSetting) - 1] = '\0';
+    #endif
 
         if (hashedInput == NULL) {
             ret = WS_FATAL_ERROR;
@@ -3120,28 +3246,13 @@ static void DoFakePasswordCheck(WS_UserAuthData* authData)
     char* fakePwStr = NULL;
     const byte* fakePw = NULL;
     word32 fakePwSz = 0;
+    /* Checked as an account with no hash, which costs cachedFakeHash. */
     const char* fakeHash = "*";
 
     if (authData->type == WOLFSSH_USERAUTH_PASSWORD) {
         fakePw = authData->sf.password.password;
         fakePwSz = authData->sf.password.passwordSz;
     }
-
-#ifdef HAVE_SHADOW
-    if (numCachedFakeHashes > 0) {
-        /* Byte-sum selects which cached hash to use. Deterministic but
-         * attacker-predictable; impact is marginal on typical systems
-         * where all accounts share one algorithm. */
-        word32 hashIdx = 0;
-        word32 i;
-        if (authData->username != NULL) {
-            for (i = 0; i < authData->usernameSz; i++) {
-                hashIdx += authData->username[i];
-            }
-        }
-        fakeHash = cachedFakeHashes[hashIdx % numCachedFakeHashes];
-    }
-#endif
 
     fakePwStr = (char*)WMALLOC(fakePwSz + 1, NULL, DYNTYPE_STRING);
     if (fakePwStr != NULL) {
