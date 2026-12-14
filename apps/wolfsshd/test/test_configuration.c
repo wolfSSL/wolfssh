@@ -6554,6 +6554,9 @@ static int test_ConfigGlobalOnlyOptionsInMatch(void)
     static const GLOBAL_ONLY_VECTOR lines[] = {
         { "wolfSSH_TrustedSystemCAKeys yes", WS_BAD_ARGUMENT },
         { "wolfSSH_TrustedUserCAStore yes", WS_BAD_ARGUMENT },
+#ifndef _WIN32
+        { "ListenAddress 127.0.0.1", WS_BAD_ARGUMENT },
+#endif
 #ifdef WOLFSSH_IGNORE_UNKNOWN_CONFIG
         { "HostKey /etc/ssh/host_key", WS_SUCCESS },
         { "HostCertificate /etc/ssh/host_cert.pem", WS_SUCCESS },
@@ -6628,6 +6631,79 @@ static int test_ConfigGlobalOnlyOptionsInMatch(void)
 
     return ret;
 }
+
+#ifndef _WIN32
+/* ListenAddress takes one numeric address and no port. */
+static int test_ConfigListenAddress(void)
+{
+    int ret = WS_SUCCESS;
+    int i;
+    int rc;
+    WOLFSSHD_CONFIG* conf;
+    const char* got;
+    static CONFIG_LINE_VECTOR vectors[] = {
+        {"IPv4", "ListenAddress 127.0.0.1", 0},
+        {"IPv4 any", "ListenAddress 0.0.0.0", 0},
+        {"IPv6", "ListenAddress ::1", 0},
+        {"IPv6 any", "ListenAddress ::", 0},
+        {"Trailing whitespace", "ListenAddress 127.0.0.1  \n", 0},
+        {"Host name", "ListenAddress localhost", 1},
+        {"IPv4 with port", "ListenAddress 127.0.0.1:2222", 1},
+        {"Bracketed IPv6", "ListenAddress [::1]", 1},
+        {"Bracketed IPv6 with port", "ListenAddress [::1]:2222", 1},
+        {"Routing domain", "ListenAddress 127.0.0.1 rdomain1", 1},
+        {"No value", "ListenAddress \n", 1},
+    };
+
+    for (i = 0; i < (int)(sizeof(vectors) / sizeof(*vectors)); i++) {
+        Log("    Testing scenario: %s.", vectors[i].desc);
+        conf = wolfSSHD_ConfigNew(NULL);
+        if (conf == NULL) {
+            ret = WS_MEMORY_E;
+        }
+        if (ret == WS_SUCCESS) {
+            rc = ParseConfigLine(&conf, vectors[i].line,
+                    (int)WSTRLEN(vectors[i].line), 0);
+            got = wolfSSHD_ConfigGetListenAddress(conf);
+            if (vectors[i].shouldFail ? (rc == WS_SUCCESS || got != NULL) :
+                    (rc != WS_SUCCESS || got == NULL ||
+                     WSTRCHR(got, ' ') != NULL)) {
+                ret = WS_FATAL_ERROR;
+            }
+        }
+        ret = CheckScenario(ret == WS_SUCCESS);
+        wolfSSHD_ConfigFree(conf);
+        if (ret != WS_SUCCESS) {
+            break;
+        }
+    }
+
+    if (ret == WS_SUCCESS) {
+        Log("    Testing scenario: second ListenAddress rejected.");
+        conf = wolfSSHD_ConfigNew(NULL);
+        if (conf == NULL) {
+            ret = WS_MEMORY_E;
+        }
+        if (ret == WS_SUCCESS) {
+            ret = ParseConfigLine(&conf, "ListenAddress 127.0.0.1",
+                    (int)WSTRLEN("ListenAddress 127.0.0.1"), 0);
+        }
+        if (ret == WS_SUCCESS) {
+            rc = ParseConfigLine(&conf, "ListenAddress ::1",
+                    (int)WSTRLEN("ListenAddress ::1"), 0);
+            got = wolfSSHD_ConfigGetListenAddress(conf);
+            if (rc == WS_SUCCESS || got == NULL ||
+                    WSTRCMP(got, "127.0.0.1") != 0) {
+                ret = WS_FATAL_ERROR;
+            }
+        }
+        ret = CheckScenario(ret == WS_SUCCESS);
+        wolfSSHD_ConfigFree(conf);
+    }
+
+    return ret;
+}
+#endif /* !_WIN32 */
 
 #ifdef WOLFSSHD_WIN_STORE_CONFIG
 /* NULL-argument and replace-existing coverage for the three wolfSSH_WinUser*
@@ -8984,6 +9060,9 @@ const TEST_CASE testCases[] = {
     TEST_DECL(test_ParseConfigLine),
     TEST_DECL(test_ConfigOptionPrefixOrder),
     TEST_DECL(test_ConfigGlobalOnlyOptionsInMatch),
+#ifndef _WIN32
+    TEST_DECL(test_ConfigListenAddress),
+#endif
 #ifdef WOLFSSHD_WIN_STORE_CONFIG
     TEST_DECL(test_ConfigSetWinUserOptions),
 #endif

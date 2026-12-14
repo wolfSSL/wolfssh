@@ -22,6 +22,36 @@ AuthorizedKeysFile $PWD/authorized_keys_test
 
 EOF
 
+cat <<EOF > sshd_config_test_listen
+Port $PORT
+ListenAddress 127.0.0.1
+Protocol 2
+LoginGraceTime 600
+PermitRootLogin yes
+PasswordAuthentication yes
+PermitEmptyPasswords no
+UsePrivilegeSeparation no
+UseDNS no
+HostKey $PWD/../../../keys/server-key.pem
+AuthorizedKeysFile $PWD/authorized_keys_test
+
+EOF
+
+cat <<EOF > sshd_config_test_listen6
+Port $PORT
+ListenAddress ::
+Protocol 2
+LoginGraceTime 600
+PermitRootLogin yes
+PasswordAuthentication yes
+PermitEmptyPasswords no
+UsePrivilegeSeparation no
+UseDNS no
+HostKey $PWD/../../../keys/server-key.pem
+AuthorizedKeysFile $PWD/authorized_keys_test
+
+EOF
+
 cat <<EOF > sshd_config_test_multi_hostkey
 Port $PORT
 Protocol 2

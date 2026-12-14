@@ -4672,6 +4672,62 @@ static int PendingConnection(WS_SOCKET_T fd)
     return ret;
 }
 
+/* Listens on the numeric ListenAddress only. Returns WS_SUCCESS on success. */
+static int SSHD_ListenOnAddress(WS_SOCKET_T* listenFd, const char* addr,
+    word16 port)
+{
+    int ret = WS_SUCCESS;
+#ifndef _WIN32
+    int on = 1;
+    char portStr[6];
+    struct addrinfo hints;
+    struct addrinfo* res = NULL;
+    WS_SOCKET_T fd = -1;
+#endif
+
+#ifdef _WIN32
+    (void)listenFd;
+    (void)addr;
+    (void)port;
+    ret = WS_NOT_COMPILED;
+#else
+    WMEMSET(&hints, 0, sizeof(hints));
+    hints.ai_flags = AI_NUMERICHOST | AI_NUMERICSERV | AI_PASSIVE;
+    hints.ai_socktype = SOCK_STREAM;
+    WSNPRINTF(portStr, sizeof(portStr), "%u", (unsigned int)port);
+
+    if (getaddrinfo(addr, portStr, &hints, &res) != 0) {
+        ret = WS_FATAL_ERROR;
+    }
+    if (ret == WS_SUCCESS) {
+        /* tcp_socket also sets up SIGPIPE handling, as tcp_listen does */
+        tcp_socket(&fd, res->ai_family);
+        /* As in OpenSSH, an IPv6 address takes no IPv4 connections */
+        if ((res->ai_family == AF_INET6 && setsockopt(fd, IPPROTO_IPV6,
+                    IPV6_V6ONLY, &on, sizeof(on)) != 0) ||
+                setsockopt(fd, SOL_SOCKET, SO_REUSEADDR, &on,
+                    sizeof(on)) != 0 ||
+                bind(fd, res->ai_addr, res->ai_addrlen) != 0 ||
+                listen(fd, NUM_SOCKETS) != 0) {
+            WCLOSESOCKET(fd);
+            ret = WS_FATAL_ERROR;
+        }
+    }
+    if (ret == WS_SUCCESS) {
+        *listenFd = fd;
+    }
+    else {
+        wolfSSH_Log(WS_LOG_ERROR, "[SSHD] Unable to listen on %s port %u",
+            addr, (unsigned int)port);
+    }
+    if (res != NULL) {
+        freeaddrinfo(res);
+    }
+#endif
+
+    return ret;
+}
+
 int   myoptind = 0;
 char* myoptarg = NULL;
 
@@ -5126,8 +5182,16 @@ static int StartSSHD(int argc, char** argv)
     if (ret == WS_SUCCESS && !testMode) {
         wolfSSHD_ConfigSavePID(conf);
         wolfSSH_Log(WS_LOG_INFO, "[SSHD] Starting to listen on port %d", port);
-        tcp_listen(&listenFd, &port, 1);
-        wolfSSH_Log(WS_LOG_INFO, "[SSHD] Listening on port %d", port);
+        if (wolfSSHD_ConfigGetListenAddress(conf) == NULL) {
+            tcp_listen(&listenFd, &port, 1);
+        }
+        else {
+            ret = SSHD_ListenOnAddress(&listenFd,
+                wolfSSHD_ConfigGetListenAddress(conf), port);
+        }
+        if (ret == WS_SUCCESS) {
+            wolfSSH_Log(WS_LOG_INFO, "[SSHD] Listening on port %d", port);
+        }
         if (wolfSSHD_AuthReducePermissions(auth) != WS_SUCCESS) {
             wolfSSH_Log(WS_LOG_INFO, "[SSHD] Error lowering permissions level");
             ret = WS_FATAL_ERROR;

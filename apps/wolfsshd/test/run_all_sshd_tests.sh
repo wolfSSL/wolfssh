@@ -50,6 +50,7 @@ extra_test_cases=(
  "strictmodes_hostkey_negative"
  "no_usable_hostkey_negative"
  "upn_unenforceable_negative"
+ "listen_address_negative"
  "sshd_login_grace_test.sh"
  "sshd_privdrop_fail_test.sh"
  "sshd_chroot_fail_test.sh"
@@ -60,6 +61,8 @@ extra_test_cases=(
  "sshd_x509_upn_fail.sh"
  "sshd_mldsa_composite_test.sh"
  "sshd_multi_hostkey_test.sh"
+ "sshd_listen_address_test.sh"
+ "sshd_listen_address6_test.sh"
  "sshd_ossh_cert_test.sh"
 )
 
@@ -492,6 +495,46 @@ EOF
     rm -f nousable_hostkey sshd_config_test_nousable nousable_log.txt
 }
 
+# Negative test: a ListenAddress the host does not have must stop startup.
+# 192.0.2.1 is reserved for documentation (RFC 5737), so the bind fails.
+run_listen_address_negative_test() {
+    if should_skip "listen_address_negative"; then
+        return
+    fi
+    printf "ListenAddress bind failure negative test ... "
+    cp ../../../keys/server-key.pem listen_bad_hostkey.pem
+    chmod 600 listen_bad_hostkey.pem
+    cat <<EOF > sshd_config_test_listen_bad
+Port $STRICTMODES_PORT
+StrictModes no
+UsePrivilegeSeparation no
+HostKey listen_bad_hostkey.pem
+ListenAddress 192.0.2.1
+EOF
+    rm -f listen_bad_log.txt
+    TIMEOUT=""
+    if command -v timeout >/dev/null 2>&1; then
+        TIMEOUT="timeout 30"
+    fi
+    $TIMEOUT ../wolfsshd -D -d -f sshd_config_test_listen_bad \
+        -E listen_bad_log.txt
+    LISTEN_BAD_STATUS=$?
+    TOTAL=$((TOTAL+1))
+    if [ "$LISTEN_BAD_STATUS" -ne 0 ] && [ "$LISTEN_BAD_STATUS" -ne 124 ] && \
+            grep -q "Unable to listen on 192.0.2.1" listen_bad_log.txt; then
+        printf "PASSED\n"
+        PASSED=$((PASSED+1))
+    else
+        printf "FAILED!\n"
+        cat listen_bad_log.txt
+        rm -f listen_bad_hostkey.pem sshd_config_test_listen_bad \
+            listen_bad_log.txt
+        stop_wolfsshd
+        exit 1
+    fi
+    rm -f listen_bad_hostkey.pem sshd_config_test_listen_bad listen_bad_log.txt
+}
+
 # Negative test: on a build that cannot enforce AuthorizedUPNDomains (wolfSSL
 # without FPKI), wolfSSHd must refuse to start rather than silently ignore the
 # configured realm policy. The directive is placed inside a Match block so the
@@ -828,6 +871,7 @@ local_sshd_tests=(
  "strictmodes_hostkey_negative"
  "no_usable_hostkey_negative"
  "upn_unenforceable_negative"
+ "listen_address_negative"
  "sshd_login_grace_test.sh"
  "sshd_privdrop_fail_test.sh"
  "sshd_chroot_fail_test.sh"
@@ -841,6 +885,7 @@ if [ "$USING_LOCAL_HOST" == 1 ]; then
             strictmodes_hostkey_negative) run_strictmodes_negative_test ;;
             no_usable_hostkey_negative) run_no_usable_hostkey_negative_test ;;
             upn_unenforceable_negative) run_upn_unenforceable_negative_test ;;
+            listen_address_negative) run_listen_address_negative_test ;;
             *) run_test "$test" ;;
         esac
     done
@@ -905,6 +950,33 @@ elif matches "sshd_multi_hostkey_test.sh"; then
         stop_wolfsshd
     else
         printf "sshd_multi_hostkey_test.sh ... SKIPPED\n"
+        TOTAL=$((TOTAL+1))
+        SKIPPED=$((SKIPPED+1))
+    fi
+fi
+
+# ListenAddress 127.0.0.1; the test expects no answer on another address.
+if [ "$USING_LOCAL_HOST" != 1 ]; then
+    skip_local_only "sshd_listen_address_test.sh"
+elif matches "sshd_listen_address_test.sh"; then
+    start_wolfsshd "sshd_config_test_listen"
+    run_test "sshd_listen_address_test.sh"
+    printf "Shutting down test wolfSSHd\n"
+    stop_wolfsshd
+fi
+
+# ListenAddress ::; the test expects ::1 to answer and IPv4 not to.
+if [ "$USING_LOCAL_HOST" != 1 ]; then
+    skip_local_only "sshd_listen_address6_test.sh"
+elif matches "sshd_listen_address6_test.sh"; then
+    if grep -q '^00000000000000000000000000000001 ' /proc/net/if_inet6 \
+            2>/dev/null; then
+        start_wolfsshd "sshd_config_test_listen6"
+        run_test "sshd_listen_address6_test.sh"
+        printf "Shutting down test wolfSSHd\n"
+        stop_wolfsshd
+    else
+        printf "sshd_listen_address6_test.sh ... SKIPPED\n"
         TOTAL=$((TOTAL+1))
         SKIPPED=$((SKIPPED+1))
     fi
