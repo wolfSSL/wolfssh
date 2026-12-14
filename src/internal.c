@@ -16351,9 +16351,10 @@ static int HoldPacket(WOLFSSH* ssh, word32 padBucket)
     #define WOLFSSH_USERAUTH_PAD_BUCKET 64
 #endif
 
-/* padBucket: 0 for minimum padding, else pad the packet up to a multiple of
- * it. PreparePacket() must have reserved padBucket extra bytes. */
-static int BundlePacketPad(WOLFSSH* ssh, word32 padBucket)
+/* Pad, MAC and encrypt the packet that starts at packetStartIdx. padBucket:
+ * 0 for minimum padding, else pad the packet up to a multiple of it.
+ * PreparePacket() must have reserved padBucket extra bytes. */
+static int FramePacket(WOLFSSH* ssh, word32 padBucket)
 {
     byte* output = NULL;
     word32 idx = 0;
@@ -16362,15 +16363,6 @@ static int BundlePacketPad(WOLFSSH* ssh, word32 padBucket)
 
     if (ssh == NULL)
         ret = WS_BAD_ARGUMENT;
-
-    /* A held packet counts as bundled. */
-    if (ret == WS_SUCCESS && (ssh->isKeying & WOLFSSH_SELF_IS_KEYING) &&
-            ssh->outputBuffer.length >
-                ssh->packetStartIdx + LENGTH_SZ + PAD_LENGTH_SZ &&
-            IsHeldWhileKeying(ssh->outputBuffer.buffer[ssh->packetStartIdx +
-                LENGTH_SZ + PAD_LENGTH_SZ])) {
-        return HoldPacket(ssh, padBucket);
-    }
 
     if (ret == WS_SUCCESS) {
         word32 payloadSz, packetSz;
@@ -16490,6 +16482,22 @@ static int BundlePacketPad(WOLFSSH* ssh, word32 padBucket)
     }
 
     return ret;
+}
+
+/* As FramePacket(), but while this side is keying, a packet that must wait
+ * for the new keys goes to keyingHold instead. A held packet counts as
+ * bundled. */
+static int BundlePacketPad(WOLFSSH* ssh, word32 padBucket)
+{
+    if (ssh != NULL && (ssh->isKeying & WOLFSSH_SELF_IS_KEYING) &&
+            ssh->outputBuffer.length >
+                ssh->packetStartIdx + LENGTH_SZ + PAD_LENGTH_SZ &&
+            IsHeldWhileKeying(ssh->outputBuffer.buffer[ssh->packetStartIdx +
+                LENGTH_SZ + PAD_LENGTH_SZ])) {
+        return HoldPacket(ssh, padBucket);
+    }
+
+    return FramePacket(ssh, padBucket);
 }
 
 static int BundlePacket(WOLFSSH* ssh)
@@ -20938,7 +20946,10 @@ int SendDisconnect(WOLFSSH* ssh, word32 reason)
 
         ssh->outputBuffer.length = idx;
 
-        ret = BundlePacket(ssh);
+        /* DISCONNECT is never held (see IsHeldWhileKeying()), so frame it
+         * directly. HoldPacket() and ReleaseHeldPackets() send a DISCONNECT
+         * on failure: this keeps that path from calling back into them. */
+        ret = FramePacket(ssh, 0);
     }
 
     /* The packet is in the output buffer now, so a short send below leaves
