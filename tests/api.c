@@ -11593,20 +11593,17 @@ static void test_wolfSSH_FwdEchoserverSlot(void)
     AssertIntEQ(fwdSlot.lastOk, 1);
     WCLOSESOCKET(extFd);
 
-    /* The top of the range is a port. Nothing need listen there: the
-     * echoserver confirms the open before it connects. */
-    AssertIntEQ(fwdSlotDirect(ssh, 65535), 1);
-
-    /* That connect keeps failing, so the direct forward holds the slot with
-     * no socket. A cancel must not free it: it is refused, and so is the
-     * next forward, which the stale direct forward would otherwise connect
-     * to before the session drops. */
+    /* The top of the range is a port, and nothing listens there. The
+     * echoserver connects before it answers, so the open is refused and the
+     * slot is left free for the next forward. */
+    AssertIntEQ(fwdSlotDirect(ssh, 65535), 0);
+    AssertIntEQ(fwdSlotRemote(ssh, "127.0.0.1", 0), 1);
+    fwdPort = fwdSlot.boundPort;
     mark = fwdSlot.replies + 1;
-    AssertIntEQ(wolfSSH_FwdRemoteCancel(ssh, "127.0.0.1", 1234, 1),
+    AssertIntEQ(wolfSSH_FwdRemoteCancel(ssh, "127.0.0.1", fwdPort, 1),
             WS_SUCCESS);
     fwdSlotPump(ssh, &fwdSlot.replies, mark);
-    AssertIntEQ(fwdSlot.lastOk, 0);
-    AssertIntEQ(fwdSlotRemote(ssh, "127.0.0.1", 0), 0);
+    AssertIntEQ(fwdSlot.lastOk, 1);
 
     (void)wolfSSH_shutdown(ssh);
     WCLOSESOCKET(sshFd);
