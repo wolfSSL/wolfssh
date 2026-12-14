@@ -7,6 +7,7 @@ echo "Running all wolfSSHd tests"
 test_cases=(
  "sshd_port_lease_test.sh"
  "sshd_exec_test.sh"
+ "sshd_session_env_test.sh"
  "sshd_term_size_test.sh"
  "sshd_large_sftp_test.sh"
  "sshd_bad_sftp_test.sh"

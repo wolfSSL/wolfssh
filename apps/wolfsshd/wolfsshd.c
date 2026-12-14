@@ -3011,6 +3011,63 @@ static int SHELL_FlushOut(WOLFSSH* ssh, WS_SOCKET_T sshFd, word32 channelId,
     return 0;
 }
 
+/* Set the session variables OpenSSH sets: the client's address and port, the
+ * server's, and the terminal when the shell runs on one. Returns WS_SUCCESS on
+ * success. */
+static int SHELL_SetSessionEnv(WS_SOCKET_T sockFd)
+{
+    int ret = WS_SUCCESS;
+    struct sockaddr_storage peer;
+    struct sockaddr_storage local;
+    socklen_t peerSz = (socklen_t)sizeof(peer);
+    socklen_t localSz = (socklen_t)sizeof(local);
+    /* room for an IPv6 scope id */
+    char peerHost[INET6_ADDRSTRLEN + 16];
+    char localHost[INET6_ADDRSTRLEN + 16];
+    char peerPort[6];
+    char localPort[6];
+    /* each sizeof counts a NUL: room for the three spaces and the last NUL */
+    char value[sizeof(peerHost) + sizeof(localHost) + 2 * sizeof(peerPort)];
+    const char* tty;
+
+    /* Drop the daemon's own values, which the session would inherit */
+    if (unsetenv("SSH_CLIENT") != 0 || unsetenv("SSH_CONNECTION") != 0 ||
+            unsetenv("SSH_TTY") != 0) {
+        ret = WS_FATAL_ERROR;
+    }
+    if (ret == WS_SUCCESS &&
+            getpeername(sockFd, (struct sockaddr*)&peer, &peerSz) == 0 &&
+            getsockname(sockFd, (struct sockaddr*)&local, &localSz) == 0 &&
+            getnameinfo((struct sockaddr*)&peer, peerSz, peerHost,
+                sizeof(peerHost), peerPort, sizeof(peerPort),
+                NI_NUMERICHOST | NI_NUMERICSERV) == 0 &&
+            getnameinfo((struct sockaddr*)&local, localSz, localHost,
+                sizeof(localHost), localPort, sizeof(localPort),
+                NI_NUMERICHOST | NI_NUMERICSERV) == 0) {
+        WSNPRINTF(value, sizeof(value), "%s %s %s", peerHost, peerPort,
+            localPort);
+        if (setenv("SSH_CLIENT", value, 1) != 0) {
+            ret = WS_FATAL_ERROR;
+        }
+        WSNPRINTF(value, sizeof(value), "%s %s %s %s", peerHost, peerPort,
+            localHost, localPort);
+        if (ret == WS_SUCCESS && setenv("SSH_CONNECTION", value, 1) != 0) {
+            ret = WS_FATAL_ERROR;
+        }
+    }
+    else if (ret == WS_SUCCESS) {
+        wolfSSH_Log(WS_LOG_WARN,
+            "[SSHD] No connection addresses for SSH_CLIENT and SSH_CONNECTION");
+    }
+
+    tty = ttyname(STDIN_FILENO);
+    if (ret == WS_SUCCESS && tty != NULL && setenv("SSH_TTY", tty, 1) != 0) {
+        ret = WS_FATAL_ERROR;
+    }
+
+    return ret;
+}
+
 
 /* handles creating a new shell env. and maintains SSH connection for incoming
  * user input as well as output of the shell.
@@ -3215,6 +3272,12 @@ static int SHELL_Subsystem(WOLFSSHD_CONNECTION* conn, WOLFSSH* ssh,
                     "[SSHD] Error redirecting stderr pipe");
                 exit(1);
             }
+        }
+
+        /* Before the chroot, which may hide the terminal's name */
+        if (SHELL_SetSessionEnv(conn->fd) != WS_SUCCESS) {
+            wolfSSH_Log(WS_LOG_ERROR, "[SSHD] Error setting session variables");
+            exit(1);
         }
 
         /* set additional groups if needed */
