@@ -4703,6 +4703,19 @@ static int RecordingRejectSetupFwdCb(WS_FwdCbAction action, void* ctx,
     return ret;
 }
 
+/* As RecordingFwdCb, but reports that the destination could not be
+ * reached. */
+static int RecordingConnectFailFwdCb(WS_FwdCbAction action, void* ctx,
+        const char* host, word32 port)
+{
+    int ret = RecordingFwdCb(action, ctx, host, port);
+
+    if (action == WOLFSSH_FWD_LOCAL_SETUP)
+        return WS_FWD_CONNECT_E;
+
+    return ret;
+}
+
 /* Counts every action the library asks for. File scope rather than reached
  * through the callback ctx, so a zero reading means the hook did not run and
  * cannot instead mean the ctx stopped being delivered. */
@@ -11764,6 +11777,40 @@ static void TestRejectedSetupSendsNoCleanup(void)
     ret = DoReceive(harness.ssh);
     AssertChannelOpenFailResponse(&harness, ret);
     AssertIntEQ(harness.ssh->channelListSz, 0);
+    AssertIntEQ(fwdActionCount, 1);
+    AssertIntEQ(fwdActions[0], WOLFSSH_FWD_LOCAL_SETUP);
+
+    FreeChannelOpenHarness(&harness);
+}
+
+/* A setup that could not reach the destination is refused with reason 2,
+ * and, having set nothing up, is owed no cleanup. */
+static void TestConnectFailSendsConnectFailed(void)
+{
+    ChannelOpenHarness harness;
+    byte extra[128];
+    byte in[192];
+    word32 extraSz;
+    word32 inSz;
+    int ret;
+
+    fwdActionCount = 0;
+
+    extraSz = BuildDirectTcpipExtra("127.0.0.1", 8080, "127.0.0.1", 2222,
+            extra, sizeof(extra));
+    inSz = BuildChannelOpenPacket("direct-tcpip", 9, 0x4000, 0x8000,
+            extra, extraSz, in, sizeof(in));
+
+    InitChannelOpenHarness(&harness, in, inSz);
+    AssertIntEQ(wolfSSH_CTX_SetFwdCb(harness.ctx, RecordingConnectFailFwdCb,
+            NULL), WS_SUCCESS);
+
+    ret = DoReceive(harness.ssh);
+    AssertChannelOpenFailResponse(&harness, ret);
+    AssertIntEQ(ParseChannelOpenFailRecipient(harness.io.out, harness.io.outSz),
+            9);
+    AssertIntEQ(ParseChannelOpenFailReason(harness.io.out, harness.io.outSz),
+            OPEN_CONNECT_FAILED);
     AssertIntEQ(fwdActionCount, 1);
     AssertIntEQ(fwdActions[0], WOLFSSH_FWD_LOCAL_SETUP);
 
@@ -27778,6 +27825,7 @@ int main(int argc, char** argv)
     TestSessionCloseSendsNoFwdAction();
     TestFailedOpenAfterSetupSendsCleanup();
     TestRejectedSetupSendsNoCleanup();
+    TestConnectFailSendsConnectFailed();
     TestSessionFreeSendsLocalCleanup();
     TestChannelFreeSendsLocalCleanup();
     TestForwardedTcpipOnServerSendsOpenFail();

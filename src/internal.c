@@ -13615,6 +13615,9 @@ static int DoChannelOpen(WOLFSSH* ssh,
                         ret = ssh->ctx->fwdCb(WOLFSSH_FWD_CHANNEL_ID,
                                 ssh->fwdCbCtx, NULL, newChannel->channel);
                     }
+                    else if (ret == WS_FWD_CONNECT_E) {
+                        fail_reason = OPEN_CONNECT_FAILED;
+                    }
                 }
                 else {
                     /* Both forwarding channel types require an explicit policy
@@ -13665,6 +13668,8 @@ static int DoChannelOpen(WOLFSSH* ssh,
         }
         else if (fail_reason == OPEN_ADMINISTRATIVELY_PROHIBITED)
             description = "Administratively prohibited.";
+        else if (fail_reason == OPEN_CONNECT_FAILED)
+            description = "Connect failed.";
         else if (fail_reason == OPEN_UNKNOWN_CHANNEL_TYPE)
             description = "Channel type not supported.";
         else if (fail_reason == OPEN_RESOURCE_SHORTAGE)

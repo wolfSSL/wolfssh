@@ -321,23 +321,27 @@ typedef enum WS_FwdCbError {
     WS_FWD_NOT_AVAILABLE,
     WS_FWD_INVALID_ACTION,
     WS_FWD_PEER_E,
+    WS_FWD_CONNECT_E, /* LOCAL_SETUP could not reach the destination */
 } WS_FwdCbError;
 
 #ifndef WS_FWD_PORT_CHECK
     /* Boundary of the WS_CallbackFwd return convention below; not an error
-     * code. The lowest unprivileged port, and must stay above WS_FWD_PEER_E. */
+     * code. The lowest unprivileged port, and must stay above
+     * WS_FWD_CONNECT_E. */
     #define WS_FWD_PORT_CHECK 1024
-#else
-    #if (WS_FWD_PEER_E > WS_FWD_PORT_CHECK)
-        #error "WS_FWD_PORT_CHECK set to value in WS_FwdCbError range."
-    #endif
 #endif
+/* Fails to compile if WS_FWD_PORT_CHECK is in the WS_FwdCbError range. An
+ * #if cannot see enum constants. */
+typedef char WS_FwdPortCheckAboveErrors[
+        (WS_FWD_PORT_CHECK > WS_FWD_CONNECT_E) ? 1 : -1];
 
 /* Return value: below WS_FWD_PORT_CHECK is a WS_FwdCbError status
  * (WS_FWD_SUCCESS is success); at or above it is the unprivileged port a
  * WOLFSSH_FWD_REMOTE_SETUP allocated for a port-0 request, for the server to
  * report to the peer. A rejected port-0 setup gets a WOLFSSH_FWD_REMOTE_CLEANUP
- * even though the setup returned success. */
+ * even though the setup returned success. A WOLFSSH_FWD_LOCAL_SETUP failure
+ * is refused as administratively prohibited, except WS_FWD_CONNECT_E, which
+ * is refused as a failed connect (RFC 4254 section 5.1, reason 2). */
 typedef int (*WS_CallbackFwd)(WS_FwdCbAction action, void* fwdCbCtx,
         const char* address, word32 port);
 /* Reserved. wolfSSH_CTX_SetFwdCb() stores one of these, but nothing in the
