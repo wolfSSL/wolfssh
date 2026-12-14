@@ -69,6 +69,8 @@
 #include <unistd.h>
 #include <sys/stat.h>
 #include <errno.h>
+#include <sys/socket.h>
+#include <netdb.h>
 #endif
 #ifdef _WIN32
 #include <process.h>
@@ -534,7 +536,8 @@ enum {
     OPT_AUTHORIZED_UPN_DOMAINS  = 31,
     OPT_HOST_KEY_STORE          = 32,
     OPT_HOST_KEY_STORE_SUBJECT  = 33,
-    OPT_HOST_KEY_STORE_FLAGS    = 34
+    OPT_HOST_KEY_STORE_FLAGS    = 34,
+    OPT_LISTEN_ADDRESS          = 35
 };
 
 /* bit in WOLFSSHD_CONFIG.setMask recording that option 'o' was set on a node.
@@ -577,6 +580,9 @@ static const CONFIG_OPTION options[] = {
     {OPT_HOST_CERT,               "HostCertificate"},
     {OPT_TRUSTED_USER_CA_KEYS,    "TrustedUserCAKeys"},
     {OPT_PIDFILE,                 "PidFile"},
+#ifndef _WIN32
+    {OPT_LISTEN_ADDRESS,          "ListenAddress"},
+#endif
     {OPT_BANNER,                  "Banner"},
     {OPT_STRICT_MODES,            "StrictModes"},
     {OPT_TRUSTED_SYSTEM_CA_KEYS,  "wolfSSH_TrustedSystemCAKeys"},
@@ -1481,6 +1487,50 @@ static int CheckNotInMatch(const WOLFSSHD_CONFIG* conf, const char* option)
     return ret;
 }
 
+#ifndef _WIN32
+/* One numeric address, without a port; the port comes from Port. Takes the
+ * rest of the line so trailing words are rejected. Returns WS_SUCCESS on
+ * success. */
+static int HandleListenAddress(WOLFSSHD_CONFIG* conf, const char* line,
+    int lineSz)
+{
+    int ret;
+    int rc;
+    struct addrinfo hints;
+    struct addrinfo* res = NULL;
+
+    ret = CheckNotInMatch(conf, "ListenAddress");
+    if (ret == WS_SUCCESS && line == NULL) {
+        ret = WS_BAD_ARGUMENT;
+    }
+    if (ret == WS_SUCCESS && conf->listenAddress != NULL) {
+        wolfSSH_Log(WS_LOG_ERROR, "[SSHD] Only one ListenAddress is supported");
+        ret = WS_BAD_ARGUMENT;
+    }
+    if (ret == WS_SUCCESS) {
+        ret = CreateString(&conf->listenAddress, line, lineSz, conf->heap);
+    }
+    if (ret == WS_SUCCESS) {
+        WMEMSET(&hints, 0, sizeof(hints));
+        hints.ai_flags = AI_NUMERICHOST | AI_PASSIVE;
+        hints.ai_socktype = SOCK_STREAM;
+        rc = getaddrinfo(conf->listenAddress, NULL, &hints, &res);
+        if (rc != 0) {
+            wolfSSH_Log(WS_LOG_ERROR, "[SSHD] ListenAddress %s is not a "
+                "numeric IPv4 or IPv6 address: %s", conf->listenAddress,
+                gai_strerror(rc));
+            FreeString(&conf->listenAddress, conf->heap);
+            ret = WS_BAD_ARGUMENT;
+        }
+        else {
+            freeaddrinfo(res);
+        }
+    }
+
+    return ret;
+}
+#endif
+
 /* Returns the keyword a config option tag came from, for log messages. */
 static const char* OptionName(int opt)
 {
@@ -1622,6 +1672,11 @@ static int HandleConfigOption(WOLFSSHD_CONFIG** conf, int opt,
         case OPT_PIDFILE:
             ret = SetFileString(&(*conf)->pidFile, value, (*conf)->heap);
             break;
+    #ifndef _WIN32
+        case OPT_LISTEN_ADDRESS:
+            ret = HandleListenAddress(*conf, full, fullSz);
+            break;
+    #endif
         case OPT_BANNER:
             ret = SetFileString(&(*conf)->banner, value, (*conf)->heap);
             break;
@@ -2623,6 +2678,17 @@ int wolfSSHD_ConfigSetUserCAKeysFile(WOLFSSHD_CONFIG* conf, const char* file)
 
     if (ret == WS_SUCCESS) {
         ret = SetFileString(&conf->userCAKeysFile, file, conf->heap);
+    }
+
+    return ret;
+}
+
+const char* wolfSSHD_ConfigGetListenAddress(const WOLFSSHD_CONFIG* conf)
+{
+    const char* ret = NULL;
+
+    if (conf != NULL) {
+        ret = conf->listenAddress;
     }
 
     return ret;
