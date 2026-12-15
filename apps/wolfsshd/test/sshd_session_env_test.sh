@@ -28,8 +28,8 @@ fail() {
 # whatever the server sees, so it is not compared with $1.
 OUT=`$TEST_CLIENT -Y -q -c 'echo "env:$SSH_CLIENT|$SSH_CONNECTION|${SSH_TTY:-none}"' \
     -u $USER -i $PRIVATE_KEY -j $PUBLIC_KEY -h "$1" -p "$2" | tr -d '\r'`
-echo "$OUT"
-echo "$OUT" | awk -F'|' -v port="$2" '
+printf '%s\n' "$OUT"
+printf '%s\n' "$OUT" | awk -F'|' -v port="$2" '
     /^env:/ {
         sub(/^env:/, "")
         n = split($1, c, " ")
@@ -43,9 +43,9 @@ echo "$OUT" | awk -F'|' -v port="$2" '
 # A shell on a terminal: SSH_TTY names that terminal.
 OUT=`printf 'echo "tty:$SSH_TTY:"; exit\n' | timeout 30 $TEST_CLIENT -Y -q -t \
     -u $USER -i $PRIVATE_KEY -j $PUBLIC_KEY -h "$1" -p "$2" | tr -d '\r'`
-echo "$OUT"
+printf '%s\n' "$OUT"
 # Unanchored: the shell may write terminal escapes before the line.
-echo "$OUT" | grep -a -q -E "tty:/dev/[^:]+:" ||
+printf '%s\n' "$OUT" | grep -a -q -E "tty:/dev/[^:]+:" ||
     fail "SSH_TTY is wrong for a shell on a terminal"
 
 cd "$TESTDIR"
