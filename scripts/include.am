@@ -27,6 +27,9 @@ dist_noinst_SCRIPTS+= scripts/sshclient.test
 # or predates strict KEX.
 dist_noinst_SCRIPTS+= scripts/openssh-interop.test
 
+# Skips itself when OpenSSH or this build lacks ssh-mldsa44-ed25519.
+dist_noinst_SCRIPTS+= scripts/openssh-mldsa-interop.test
+
 dist_noinst_SCRIPTS+= scripts/fwd.test
 dist_noinst_SCRIPTS+= scripts/fwd-bulk.test
 dist_noinst_SCRIPTS+= scripts/fwd-lost.test

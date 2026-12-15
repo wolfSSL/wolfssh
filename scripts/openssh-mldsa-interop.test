@@ -1,0 +1,341 @@
+#!/bin/sh
+
+# OpenSSH interop test for the ML-DSA-44/Ed25519 composite key under its
+# registered name, ssh-mldsa44-ed25519 (draft-ietf-sshm-composite-sigs).
+#
+# Part 1 puts the OpenSSH client on the wolfSSH echoserver. The echoserver
+# offers its ML-DSA-44/Ed25519 host key, and the client authenticates with
+# an ML-DSA-44/Ed25519 key made by ssh-keygen.
+#
+# Part 2 puts the wolfSSH example client on OpenSSH's sshd. sshd's host key
+# is made by apps/wolfssh-keygen, in a build that has it, and checked against
+# known_hosts. The client loads an ssh-keygen private key to authenticate
+# with.
+#
+# OpenSSH knows the key only by the registered name from 10.6 on; one that
+# doesn't list it is skipped. Set WOLFSSH_TEST_REQUIRE_OPENSSH_MLDSA=1 where
+# every part must run, as in CI; then a skip fails instead.
+
+no_pid=-1
+server_pid=$no_pid
+sshd_pid=$no_pid
+killer_pid=$no_pid
+work_dir="`pwd`/openssh_mldsa_interop_test$$"
+ready_file="$work_dir/ready"
+client_out="$work_dir/client.out"
+client_log="$work_dir/client.log"
+sshd_log="$work_dir/sshd.log"
+alg=ssh-mldsa44-ed25519
+probe="mldsaprobe$$"
+# Seconds any one connection is given before it is killed.
+run_limit=60
+require_all=${WOLFSSH_TEST_REQUIRE_OPENSSH_MLDSA:-0}
+
+do_cleanup() {
+    if [ $killer_pid != $no_pid ]
+    then
+        kill $killer_pid 2>/dev/null
+        killer_pid=$no_pid
+    fi
+    if [ $sshd_pid != $no_pid ]
+    then
+        kill -9 $sshd_pid 2>/dev/null
+        sshd_pid=$no_pid
+    fi
+    if [ $server_pid != $no_pid ]
+    then
+        kill -9 $server_pid 2>/dev/null
+        server_pid=$no_pid
+    fi
+    rm -rf -- "$work_dir"
+}
+
+do_trap() {
+    echo "got trap"
+    do_cleanup
+    exit 1
+}
+
+trap do_trap INT TERM
+trap do_cleanup EXIT
+
+# Wait for a backgrounded command, killing it if it outstays the limit.
+# The same watchdog as scripts/openssh-interop.test.
+wait_with_limit() {
+    watched_pid=$1
+
+    (
+        watched=0
+        while kill -0 $watched_pid 2>/dev/null; do
+            if [ $watched -ge $run_limit ]; then
+                kill -9 $watched_pid 2>/dev/null
+                break
+            fi
+            sleep 1
+            watched=$((watched + 1))
+        done
+    ) 2>/dev/null &
+    killer_pid=$!
+
+    wait $watched_pid
+    watched_status=$?
+
+    kill $killer_pid 2>/dev/null
+    killer_pid=$no_pid
+
+    return $watched_status
+}
+
+fail() {
+    printf '\n\n%s\n' "$1"
+    do_cleanup
+    exit 1
+}
+
+require_note="WOLFSSH_TEST_REQUIRE_OPENSSH_MLDSA=1 does not allow skipping"
+
+skip() {
+    [ "$require_all" = 1 ] && fail "$1; $require_note"
+    printf '%s, skipping\n' "$1"
+    rm -rf -- "$work_dir"
+    exit 77
+}
+
+# Skip the part named by $2, keeping the part that already passed.
+skip_rest() {
+    [ "$require_all" = 1 ] && fail "$1; $require_note $2"
+    echo "$1, skipping $2"
+    do_cleanup
+    exit 0
+}
+
+command -v ssh > /dev/null 2>&1 || skip "no ssh in the path"
+command -v ssh-keygen > /dev/null 2>&1 || skip "no ssh-keygen in the path"
+
+ssh_version=`ssh -V 2>&1`
+case "$ssh_version" in
+    OpenSSH_*) ;;
+    *) skip "ssh is not OpenSSH ($ssh_version)" ;;
+esac
+
+ssh -Q key 2>/dev/null | grep -qx "$alg" \
+    || skip "$ssh_version doesn't know $alg"
+
+[ -x ./examples/echoserver/echoserver ] || skip "echoserver doesn't exist"
+[ -x ./examples/client/client ] || skip "the example client wasn't built"
+
+WOLFSSH_OPTIONS=`./apps/wolfssh-options` \
+    || fail "couldn't run ./apps/wolfssh-options"
+echo "$WOLFSSH_OPTIONS" | grep -qx MLDSA44_ED25519 \
+    || skip "this wolfSSH build has no $alg"
+
+# The echoserver reads its composite host key from ./keys.
+[ -f ./keys/server-key-mldsa44ed25519 ] \
+    || skip "no keys/server-key-mldsa44ed25519 in the build directory"
+
+mkdir -p "$work_dir" || exit 1
+
+# One user key for both parts. ssh-keygen writes it 0600, as ssh wants.
+ssh-keygen -q -t mldsa44-ed25519 -N '' -C hansel -f "$work_dir/user" \
+    < /dev/null || fail "couldn't make an $alg user key"
+
+echo "Test the OpenSSH client against the wolfSSH echoserver with $alg"
+
+# -k gives the echoserver the composite host key and both of its names, in
+# wolfSSH's default order. -j adds the user key under the comment's name.
+rm -f "$ready_file"
+./examples/echoserver/echoserver -1 -f \
+    -k "$alg,$alg@openssh.com" -j "$work_dir/user.pub" \
+    -R "$ready_file" > "$work_dir/server.log" 2>&1 &
+server_pid=$!
+
+counter=0
+while [ ! -s "$ready_file" ] && [ "$counter" -lt 100 ]; do
+    sleep 0.1
+    counter=$((counter + 1))
+done
+if [ ! -s "$ready_file" ]; then
+    cat "$work_dir/server.log"
+    fail "NO ready file, the echoserver never came up"
+fi
+port=`cat "$ready_file"`
+
+# The 0x03 after the line tells the echoserver the session is over.
+printf '%s\n\003' "$probe" | \
+    ssh -vvv -T -F /dev/null -p $port \
+        -o StrictHostKeyChecking=no \
+        -o UserKnownHostsFile=/dev/null \
+        -o IdentitiesOnly=yes \
+        -o PreferredAuthentications=publickey \
+        -o "HostKeyAlgorithms=$alg" \
+        -o "PubkeyAcceptedAlgorithms=$alg" \
+        -i "$work_dir/user" hansel@127.0.0.1 \
+        > "$client_out" 2> "$client_log" &
+wait_with_limit $!
+ssh_status=$?
+
+kill -9 $server_pid 2>/dev/null
+wait $server_pid 2>/dev/null
+server_pid=$no_pid
+
+if [ $ssh_status -ne 0 ]; then
+    cat "$client_log" "$work_dir/server.log"
+    fail "the OpenSSH client couldn't open a session"
+fi
+
+# OpenSSH ends its debug lines with CR LF.
+grep -q "kex: host key algorithm: $alg[[:space:]]*\$" "$client_log" \
+    || fail "the OpenSSH client didn't negotiate an $alg host key"
+grep -q "signing using $alg " "$client_log" \
+    || fail "the OpenSSH client didn't sign its user auth with $alg"
+grep -q 'Authenticated to .* using "publickey"' "$client_log" \
+    || fail "the echoserver didn't accept the $alg user key"
+grep -q "$probe" "$client_out" \
+    || fail "the echoserver's reply didn't make it back"
+
+echo "the OpenSSH client and the echoserver both used $alg"
+
+# Part 2 needs an sshd that knows the key type. Prefer the one installed
+# beside ssh, which matches the version checked above; a vendor sshd in
+# /usr/sbin can be older.
+ssh_path=`command -v ssh`
+ssh_dir=`dirname "$ssh_path"`
+sshd_bin=
+for candidate in "$ssh_dir/../sbin/sshd" "$ssh_dir/sshd" \
+    /usr/local/sbin/sshd /opt/homebrew/sbin/sshd /usr/sbin/sshd
+do
+    [ -x "$candidate" ] && sshd_bin="$candidate" && break
+done
+if [ -z "$sshd_bin" ]; then
+    skip_rest "no sshd on this machine" "the wolfSSH client half"
+fi
+
+echo "Test the wolfSSH client against OpenSSH's sshd with $alg"
+
+# A host key from wolfSSH's key generator has OpenSSH load and sign with a
+# key wolfSSH wrote. The generator is only built with --enable-keygen.
+if echo "$WOLFSSH_OPTIONS" | grep -qx KEYGEN; then
+    (umask 077; ./apps/wolfssh-keygen mldsa44-ed25519 > "$work_dir/hostkey") \
+        || fail "apps/wolfssh-keygen couldn't make an $alg host key"
+    ssh-keygen -y -f "$work_dir/hostkey" > "$work_dir/hostkey.pub" \
+        || fail "ssh-keygen couldn't read the $alg key wolfSSH made"
+    echo "sshd's host key was made by wolfSSH"
+else
+    [ "$require_all" = 1 ] && fail "built without keygen; \
+WOLFSSH_TEST_REQUIRE_OPENSSH_MLDSA=1 needs --enable-keygen"
+    ssh-keygen -q -t mldsa44-ed25519 -N '' -f "$work_dir/hostkey" \
+        < /dev/null || fail "couldn't make an $alg host key for sshd"
+    echo "sshd's host key was made by ssh-keygen; this build has no keygen"
+fi
+
+# The client's HOME is the work dir; trust sshd's host key there.
+mkdir -p "$work_dir/.ssh" || fail "couldn't make the client's ~/.ssh"
+{ printf '127.0.0.1 '; cut -d' ' -f1,2 "$work_dir/hostkey.pub"; } \
+    > "$work_dir/.ssh/known_hosts" \
+    || fail "couldn't write the client's known_hosts"
+
+cp "$work_dir/user.pub" "$work_dir/authorized_keys" \
+    || fail "couldn't write the authorized_keys file"
+chmod 600 "$work_dir/authorized_keys"
+
+# Same sshd setup as scripts/openssh-interop.test: -f /dev/null keeps the
+# machine's sshd_config out, -ddd keeps it in the foreground for one
+# connection, and ForceCommand stands in for the login shell. Returns 2
+# when sshd can't load the host key, so the caller can skip.
+start_sshd() {
+    rm -f "$sshd_log"
+    "$sshd_bin" -ddd -f /dev/null -p "$1" \
+        -h "$work_dir/hostkey" \
+        -o "ListenAddress=127.0.0.1" \
+        -o "HostKeyAlgorithms=$alg" \
+        -o "PubkeyAcceptedAlgorithms=$alg" \
+        -o "AuthorizedKeysFile=$work_dir/authorized_keys" \
+        -o "StrictModes=no" \
+        -o "PasswordAuthentication=no" \
+        -o "ForceCommand=true" \
+        -o "PidFile=none" > "$sshd_log" 2>&1 &
+    sshd_pid=$!
+
+    sshd_wait=0
+    while [ "$sshd_wait" -lt 100 ]; do
+        grep -q 'failed: Address already in use' "$sshd_log" 2>/dev/null \
+            && return 1
+        grep -q 'Server listening on' "$sshd_log" 2>/dev/null && return 0
+        if ! kill -0 $sshd_pid 2>/dev/null; then
+            grep -qiE 'no hostkeys available|unable to load host key' \
+                "$sshd_log" 2>/dev/null && return 2
+            return 1
+        fi
+        sleep 0.1
+        sshd_wait=$((sshd_wait + 1))
+    done
+
+    return 1
+}
+
+sshd_port=0
+candidate_port=$((23500 + ($$ % 1000)))
+counter=0
+while [ "$counter" -lt 5 ]; do
+    start_sshd $candidate_port
+    sshd_status=$?
+    if [ $sshd_status -eq 0 ]; then
+        sshd_port=$candidate_port
+        break
+    fi
+    kill -9 $sshd_pid 2>/dev/null
+    wait $sshd_pid 2>/dev/null
+    sshd_pid=$no_pid
+    if [ $sshd_status -eq 2 ]; then
+        tail -n 5 "$sshd_log"
+        skip_rest "$sshd_bin can't use an $alg host key" \
+            "the wolfSSH client half"
+    fi
+    candidate_port=$((candidate_port + 1))
+    counter=$((counter + 1))
+done
+
+if [ "$sshd_port" -eq 0 ]; then
+    [ -s "$sshd_log" ] && tail -n 5 "$sshd_log"
+    skip_rest "sshd wouldn't start here" "the wolfSSH client half"
+fi
+
+login_user=${USER:-`id -un`}
+[ -z "$login_user" ] && fail "couldn't work out who is running this"
+
+# No -Y: the client checks the host key against known_hosts. -x stops once
+# the session is up, and stdin is closed so a password prompt can't hang.
+# The example client chdirs before it opens -i and -j, so the paths are
+# absolute.
+HOME="$work_dir" ./examples/client/client \
+    -h 127.0.0.1 -p $sshd_port -u "$login_user" \
+    -i "$work_dir/user" -j "$work_dir/user.pub" -x \
+    < /dev/null > "$client_out" 2>&1 &
+wait_with_limit $!
+client_status=$?
+
+# sshd may still be writing its log when the client exits.
+counter=0
+while [ "$counter" -lt 50 ]; do
+    grep -q 'Accepted publickey' "$sshd_log" 2>/dev/null && break
+    sleep 0.1
+    counter=$((counter + 1))
+done
+
+if [ $client_status -ne 0 ] || ! grep -q 'Accepted publickey' "$sshd_log"
+then
+    cat "$client_out"
+    tail -n 20 "$sshd_log"
+    fail "the wolfSSH client couldn't authenticate to sshd"
+fi
+
+grep -q "kex: host key algorithm: $alg " "$sshd_log" \
+    || fail "sshd didn't negotiate an $alg host key"
+grep -Eq "authenticated 1 pkalg $alg( |\$)" "$sshd_log" \
+    || fail "sshd didn't authenticate the client with $alg"
+
+echo "the wolfSSH client and sshd both used $alg"
+
+do_cleanup
+echo "OpenSSH ML-DSA interop tests passed"
+exit 0
