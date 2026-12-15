@@ -1,0 +1,93 @@
+name: ML-DSA OpenSSH Interop Tests
+
+# Runs scripts/openssh-mldsa-interop.test against an OpenSSH built from
+# source. The runner's own OpenSSH predates ssh-mldsa44-ed25519, which
+# OpenSSH knows from 10.6 on.
+
+on:
+  push:
+    branches: [ 'master', 'main', 'release/**' ]
+  pull_request:
+    branches: [ '*' ]
+  workflow_dispatch:
+
+concurrency:
+  group: ${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: true
+
+env:
+  WOLFSSL_REF: v5.9.4-stable
+  OPENSSH_REF: V_10_6_P2
+
+jobs:
+  mldsa_interop:
+    name: ssh-mldsa44-ed25519 with OpenSSH
+    runs-on: ubuntu-24.04
+    timeout-minutes: 20
+    steps:
+      - name: Checkout wolfSSH
+        uses: actions/checkout@v6
+        with:
+          path: wolfssh
+
+      - name: Checking cache for wolfSSL
+        uses: actions/cache@v5
+        id: cache-wolfssl
+        with:
+          path: wolfssl-install/
+          key: wolfssh-mldsa-interop-wolfssl-${{ env.WOLFSSL_REF }}-ubuntu-24.04
+
+      - name: Build wolfSSL
+        if: steps.cache-wolfssl.outputs.cache-hit != 'true'
+        run: |
+          git clone --depth 1 -b "$WOLFSSL_REF" \
+              https://github.com/wolfSSL/wolfssl.git wolfssl
+          cd wolfssl
+          ./autogen.sh
+          ./configure --enable-all --enable-mldsa \
+              --prefix="$GITHUB_WORKSPACE/wolfssl-install"
+          make -j$(nproc)
+          make install
+
+      # The cached install is only good at the prefix it was built for, and
+      # the workspace path is the same on every run.
+      - name: Checking cache for OpenSSH
+        uses: actions/cache@v5
+        id: cache-openssh
+        with:
+          path: openssh-install/
+          key: wolfssh-mldsa-interop-openssh-${{ env.OPENSSH_REF }}-ubuntu-24.04
+
+      # sshd runs unprivileged in the test, so the privsep directory only
+      # has to exist; install-nokeys skips making host keys.
+      - name: Build OpenSSH
+        if: steps.cache-openssh.outputs.cache-hit != 'true'
+        run: |
+          git clone --depth 1 -b "$OPENSSH_REF" \
+              https://github.com/openssh/openssh-portable.git openssh
+          cd openssh
+          autoreconf -i
+          ./configure --prefix="$GITHUB_WORKSPACE/openssh-install" \
+              --with-privsep-path="$GITHUB_WORKSPACE/openssh-install/empty"
+          make -j$(nproc)
+          make install-nokeys
+
+      - name: Build wolfSSH
+        working-directory: ./wolfssh
+        run: |
+          ./autogen.sh
+          ./configure --enable-all \
+              --with-wolfssl="$GITHUB_WORKSPACE/wolfssl-install"
+          make -j$(nproc)
+
+      # The OpenSSH built above goes first in the path; the script takes the
+      # sshd installed beside that ssh. Nothing may skip here.
+      - name: Run the ML-DSA interop test
+        working-directory: ./wolfssh
+        env:
+          WOLFSSH_TEST_REQUIRE_OPENSSH_MLDSA: 1
+        run: |
+          export LD_LIBRARY_PATH="$GITHUB_WORKSPACE/wolfssl-install/lib"
+          export PATH="$GITHUB_WORKSPACE/openssh-install/bin:$PATH"
+          ssh -V
+          ./scripts/openssh-mldsa-interop.test
