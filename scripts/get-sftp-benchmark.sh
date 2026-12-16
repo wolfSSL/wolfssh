@@ -83,7 +83,7 @@ EOF" /dev/null > $output_file 2>&1
 
 do_wolfssh_put_test() {
     cp $TEST_FILE $TEST_FILE-out
-    if ! RESULT=$(timeout 30 ./examples/sftpclient/wolfsftp -g -l $TEST_FILE -r $TEST_FILE-out -i $PWD/keys/hansel-key-ecc.der -j $PWD/keys/hansel-key-ecc.pub -u $USER -p $PORT); then
+    if ! RESULT=$(timeout 30 ./examples/sftpclient/wolfsftp -Y -g -l $TEST_FILE -r $TEST_FILE-out -i $PWD/keys/hansel-key-ecc.der -j $PWD/keys/hansel-key-ecc.pub -u $USER -p $PORT 2>&1); then
         echo "wolfSSH SFTP transfer failed: $RESULT" >&2
         exit 1
     fi
@@ -97,7 +97,7 @@ do_wolfssh_put_test() {
 
 do_wolfssh_get_test() {
     cp $TEST_FILE $TEST_FILE-out
-    if ! RESULT=$(timeout 30 ./examples/sftpclient/wolfsftp -G -l $TEST_FILE-out -r $TEST_FILE -i $PWD/keys/hansel-key-ecc.der -j $PWD/keys/hansel-key-ecc.pub -u $USER -p $PORT); then
+    if ! RESULT=$(timeout 30 ./examples/sftpclient/wolfsftp -Y -G -l $TEST_FILE-out -r $TEST_FILE -i $PWD/keys/hansel-key-ecc.der -j $PWD/keys/hansel-key-ecc.pub -u $USER -p $PORT 2>&1); then
         echo "wolfSSH SFTP transfer failed: $RESULT" >&2
         exit 1
     fi
