@@ -84,20 +84,6 @@ jobs:
         working-directory: ./wolfssh/
         run: make
 
-      - name: Get Saved OpenSSH Upload Results
-        id: cache-upload
-        uses: actions/cache/restore@v4
-        with:
-          path: wolfssh/openssh-average-upload.csv
-          key: openssh-average-upload-decimal-mb.csv
-
-      - name: Get Saved OpenSSH Download Results
-        id: cache-download
-        uses: actions/cache/restore@v4
-        with:
-          path: wolfssh/openssh-average-download.csv
-          key: openssh-average-download-decimal-mb.csv
-
       - name: Install gnuplot
         run: sudo apt-get install gnuplot-nox
 
@@ -131,25 +117,12 @@ jobs:
         run: |
           ./scripts/get-sftp-benchmark.sh 22222
 
-      - name: Save OpenSSH Upload Results
-        if: always() && steps.cache-upload.outputs.cache-hit != 'true' && hashFiles('wolfssh/openssh-average-upload.csv') != ''
-        uses: actions/cache/save@v4
-        with:
-          path: wolfssh/openssh-average-upload.csv
-          key: openssh-average-upload-decimal-mb.csv
-
-      - name: Save OpenSSH Download Results
-        if: always() && steps.cache-download.outputs.cache-hit != 'true' && hashFiles('wolfssh/openssh-average-download.csv') != ''
-        uses: actions/cache/save@v4
-        with:
-          path: wolfssh/openssh-average-download.csv
-          key: openssh-average-download-decimal-mb.csv
-
       - name: Store Upload Speed PNG
         uses: actions/upload-artifact@v4
         with:
           name: upload-results-pr${{ github.event.pull_request.number }}.png
           path: wolfssh/upload-results.png
+          if-no-files-found: error
           retention-days: 2
 
       - name: Store Download Speed PNG
@@ -157,6 +130,7 @@ jobs:
         with:
           name: download-results-pr${{ github.event.pull_request.number }}.png
           path: wolfssh/download-results.png
+          if-no-files-found: error
           retention-days: 2
 
 # Currently the comment in PR does not work correctly

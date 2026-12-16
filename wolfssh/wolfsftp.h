@@ -307,6 +307,9 @@ WOLFSSH_API int wolfSSH_SFTP_Rename(WOLFSSH* ssh, const char* old,
 WOLFSSH_API WS_SFTPNAME* wolfSSH_SFTP_LS(WOLFSSH* ssh, char* dir);
 WOLFSSH_API int wolfSSH_SFTP_CHMOD(WOLFSSH* ssh, char* n, char* oct);
 
+/* Get and Put call this once with the starting offset after the files are
+ * open, then with the new offset after each chunk. offset[0] holds the low
+ * 32 bits and offset[1] the high. */
 typedef void(WS_STATUS_CB)(WOLFSSH* ssh, word32* offset, char* fileName);
 WOLFSSH_API int wolfSSH_SFTP_Get(WOLFSSH* ssh, char* from, char* to,
         byte resume, WS_STATUS_CB* statusCb);

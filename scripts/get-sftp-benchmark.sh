@@ -47,11 +47,13 @@ parse_openssh_rate() {
 
 do_openssh_put_test() {
     cp $TEST_FILE $TEST_FILE-out
-    sftp_command="timeout --foreground 30 sftp -P $PORT -o BatchMode=yes -o StrictHostKeyChecking=no -i $KEY $USER@127.0.0.1"
+    # -b exits non-zero on a failed transfer; progress turns the meter back on
+    sftp_command="timeout --foreground 30 sftp -b - -P $PORT -o StrictHostKeyChecking=no -i $KEY $USER@127.0.0.1"
     output_file="sftp_log.txt"
 
     # Start the script command to capture the sftp session
 script -qec "$sftp_command << EOF
+    progress
     put $TEST_FILE $TEST_FILE-out
     bye
 EOF" /dev/null > $output_file 2>&1
@@ -65,11 +67,13 @@ EOF" /dev/null > $output_file 2>&1
 
 do_openssh_get_test() {
     cp $TEST_FILE $TEST_FILE-out
-    sftp_command="timeout --foreground 30 sftp -P $PORT -o BatchMode=yes -o StrictHostKeyChecking=no -i $KEY $USER@127.0.0.1"
+    # -b exits non-zero on a failed transfer; progress turns the meter back on
+    sftp_command="timeout --foreground 30 sftp -b - -P $PORT -o StrictHostKeyChecking=no -i $KEY $USER@127.0.0.1"
     output_file="sftp_log.txt"
 
     # Start the script command to capture the sftp session
 script -qec "$sftp_command << EOF
+    progress
     get $TEST_FILE $TEST_FILE-out
     bye
 EOF" /dev/null > $output_file 2>&1
@@ -117,7 +121,7 @@ do_create_average() {
 
 
 do_create_plot() {
-    gnuplot <<EOF
+    gnuplot <<EOF || { echo "gnuplot failed" >&2; exit 1; }
 set term pngcairo size 800,500
 set output '$OUTPUT_FILE'
 set title '$TITLE'
@@ -142,25 +146,23 @@ EOF
 echo "Starting tests"
 echo "Getting the average over $NUMBER_RUNS runs"
 
-# create openssh average if not found
+# create openssh average upload
 AVERAGE_FILE="$PWD/openssh-average-upload.csv"
-if [ ! -f "$AVERAGE_FILE" ]; then
-    echo "Collecting openssh average upload"
-    rm -f $LOG_FILE && touch $LOG_FILE
-    for run in $(seq 1 $NUMBER_RUNS); do
-        printf "Run $run: "
-        for i in "${FILE_SIZES[@]}"; do
-            tail -c "$i" /dev/urandom > "$TEST_FILE"
-            printf "$i," >> $LOG_FILE
-            do_openssh_put_test
-            printf "\n" >> $LOG_FILE
-        done
-        printf "done\n"
+echo "Collecting openssh average upload"
+rm -f $LOG_FILE && touch $LOG_FILE
+for run in $(seq 1 $NUMBER_RUNS); do
+    printf "Run $run: "
+    for i in "${FILE_SIZES[@]}"; do
+        tail -c "$i" /dev/urandom > "$TEST_FILE"
+        printf "$i," >> $LOG_FILE
+        do_openssh_put_test
+        printf "\n" >> $LOG_FILE
     done
+    printf "done\n"
+done
 
-    do_create_average
-    echo ""
-fi
+do_create_average
+echo ""
 
 # create wolfssh average upload
 echo "Collecting wolfssh average upload"
@@ -186,25 +188,23 @@ AVERAGE_FILE="$PWD/wolfssh-average-upload.csv"
 OUTPUT_FILE="$PWD/upload-results.png"
 do_create_plot
 
-# create openssh average download if not found
+# create openssh average download
 AVERAGE_FILE="$PWD/openssh-average-download.csv"
-if [ ! -f "$AVERAGE_FILE" ]; then
-    echo "Collecting openssh average download"
-    rm -f $LOG_FILE && touch $LOG_FILE
-    for run in $(seq 1 $NUMBER_RUNS); do
-        printf "Run $run: "
-        for i in "${FILE_SIZES[@]}"; do
-            tail -c "$i" /dev/urandom > "$TEST_FILE"
-            printf "$i," >> $LOG_FILE
-            do_openssh_get_test
-            printf "\n" >> $LOG_FILE
-        done
-        printf "done\n"
+echo "Collecting openssh average download"
+rm -f $LOG_FILE && touch $LOG_FILE
+for run in $(seq 1 $NUMBER_RUNS); do
+    printf "Run $run: "
+    for i in "${FILE_SIZES[@]}"; do
+        tail -c "$i" /dev/urandom > "$TEST_FILE"
+        printf "$i," >> $LOG_FILE
+        do_openssh_get_test
+        printf "\n" >> $LOG_FILE
     done
+    printf "done\n"
+done
 
-    do_create_average
-    echo ""
-fi
+do_create_average
+echo ""
 
 # create wolfssh average download
 echo "Collecting wolfssh average download"
