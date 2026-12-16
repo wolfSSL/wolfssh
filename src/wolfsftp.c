@@ -10547,8 +10547,7 @@ void wolfSSH_SFTP_Interrupt(WOLFSSH* ssh)
 /* Continuously loops over wolfSSH_SFTP_SendReadPacket() getting all data.
  *
  * resume   if set to 1 then stored offsets are searched for from -> to
- * statusCb can be NULL. If not NULL then callback function is called on each
- *          loop with bytes written.
+ * statusCb can be NULL; see WS_STATUS_CB in wolfsftp.h
  *
  * returns WS_SUCCESS on success
  * returns WS_FATAL_ERROR on low level error or SSH level error
@@ -10716,6 +10715,9 @@ int wolfSSH_SFTP_Get(WOLFSSH* ssh, char* from,
                     continue;
                 }
                 getState->localOpened = 1;
+                if (statusCb != NULL) {
+                    statusCb(ssh, getState->gOfst, from);
+                }
                 getState->state = STATE_GET_READ;
                 FALL_THROUGH;
 
@@ -10853,8 +10855,7 @@ int wolfSSH_SFTP_Get(WOLFSSH* ssh, char* from,
  * wolfSSH_SFTP_Write
  *
  * resume   if set to 1 then stored offsets are searched for from -> to
- * statusCb can be NULL. If not NULL then callback function is called on each
- *          loop with bytes written.
+ * statusCb can be NULL; see WS_STATUS_CB in wolfsftp.h
  *
  * returns WS_SUCCESS on success
  */
@@ -11060,6 +11061,9 @@ int wolfSSH_SFTP_Put(WOLFSSH* ssh, char* from, char* to, byte resume,
                     state->handleSz = 0;
                     state->state = STATE_PUT_CLOSE_LOCAL;
                     continue;
+                }
+                if (statusCb != NULL) {
+                    statusCb(ssh, state->pOfst, from);
                 }
                 state->state = STATE_PUT_WRITE;
                 FALL_THROUGH;
