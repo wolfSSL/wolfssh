@@ -1568,6 +1568,21 @@ static int doBuildRemotePath(const char* remote, char* fullpath, word32 fullpath
 }
 
 
+#if !defined(WOLFSSH_NO_TIMESTAMP) && !defined(USE_WINDOWS_API) &&\
+    defined(EXAMPLE_SFTP_BENCHMARK)
+static double benchDataEnd = 0;
+
+/* Called after each data chunk; the last call ends the timed data phase,
+ * so the rate leaves out the file closes, like OpenSSH's progress meter. */
+static void benchStatusCb(WOLFSSH* sshIn, word32* bytes, char* name)
+{
+    (void)sshIn;
+    (void)bytes;
+    (void)name;
+    benchDataEnd = current_time_ms(0);
+}
+#endif
+
 /* alternate main loop for the autopilot get/receive */
 static int doAutopilot(int cmd, char* local, char* remote)
 {
@@ -1577,11 +1592,10 @@ static int doAutopilot(int cmd, char* local, char* remote)
     WS_SFTPNAME* name  = NULL;
     word32 remoteSz;
     byte remoteAbsPath = 0;
+    WS_STATUS_CB* statusCb = NULL;
 #if !defined(WOLFSSH_NO_TIMESTAMP) && !defined(USE_WINDOWS_API) &&\
     defined(EXAMPLE_SFTP_BENCHMARK)
     double currentTime;
-    double longBytes = 0;
-    FILE* f;
 #endif
 
 
@@ -1614,14 +1628,8 @@ static int doAutopilot(int cmd, char* local, char* remote)
 
 #if !defined(WOLFSSH_NO_TIMESTAMP) && !defined(USE_WINDOWS_API) &&\
     defined(EXAMPLE_SFTP_BENCHMARK)
-    ret = WFOPEN(NULL, &f, fullpath, "rb");
-    if (ret != 0 || f == WBADFILE) return WS_BAD_FILE_E;
-    if (WFSEEK(NULL, f, 0, WSEEK_END) != 0) {
-        WFCLOSE(NULL, f);
-        return WS_BAD_FILE_E;
-    }
-    longBytes = (word32)WFTELL(NULL, f);
-    WREWIND(NULL, f);
+    statusCb = &benchStatusCb;
+    benchDataEnd = 0;
     currentTime = current_time_ms(0);
 #endif
 
@@ -1650,10 +1658,10 @@ static int doAutopilot(int cmd, char* local, char* remote)
         }
 
         if (cmd == AUTOPILOT_PUT) {
-            ret = wolfSSH_SFTP_Put(ssh, local, fullpath, 0, NULL);
+            ret = wolfSSH_SFTP_Put(ssh, local, fullpath, 0, statusCb);
         }
         else if (cmd == AUTOPILOT_GET) {
-            ret = wolfSSH_SFTP_Get(ssh, fullpath, local, 0, NULL);
+            ret = wolfSSH_SFTP_Get(ssh, fullpath, local, 0, statusCb);
         }
         err = wolfSSH_get_error(ssh);
     } while ((err == WS_WANT_READ || err == WS_WANT_WRITE ||
@@ -1679,11 +1687,23 @@ static int doAutopilot(int cmd, char* local, char* remote)
 #if !defined(WOLFSSH_NO_TIMESTAMP) && !defined(USE_WINDOWS_API) &&\
     defined(EXAMPLE_SFTP_BENCHMARK)
     else {
-        currentTime = current_time_ms(0) - currentTime;
-        double result;
-        result = (double)longBytes / 1000000;
-        result = result / ((double)currentTime / 1000000);
-        printf("Transferred %s at %.2fMB/s\n", fullpath, result);
+        /* Size the local side after the transfer: the source for a put,
+         * the destination for a get. A sizing failure is not a transfer
+         * failure. */
+        FILE* f = WBADFILE;
+        double seconds = ((benchDataEnd > 0 ? benchDataEnd :
+                    current_time_ms(0)) - currentTime) / 1000000;
+
+        if (WFOPEN(NULL, &f, local, "rb") == 0 && f != WBADFILE) {
+            if (WFSEEK(NULL, f, 0, WSEEK_END) == 0) {
+                long bytes = WFTELL(NULL, f);
+                printf("Transferred %s at %.2fMB/s\n", fullpath,
+                        ((double)bytes / 1000000) / seconds);
+            }
+            WFCLOSE(NULL, f);
+        }
+        if (f == WBADFILE)
+            fprintf(stderr, "Unable to size local file %s\n", local);
     }
 #endif
 
