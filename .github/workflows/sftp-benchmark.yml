@@ -99,7 +99,7 @@ jobs:
           key: openssh-average-download-decimal-mb.csv
 
       - name: Install gnuplot
-        run: sudo apt-get install gnuplot
+        run: sudo apt-get install gnuplot-nox
 
       - name: Setup OpenSSH Test Server
         working-directory: ./wolfssh/
