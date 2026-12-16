@@ -17,7 +17,9 @@ else
     PORT="$1"
 fi
 
-# Print the last transfer rate in the sftp progress output as MB/s
+# Print the last transfer rate in the sftp progress output as MB/s, with
+# MB meaning 10^6 bytes to match wolfsftp. The OpenSSH progress meter
+# scales by 1024, so its "MB/s" is MiB/s.
 parse_openssh_rate() {
     TRANSFER_MBS="$(tr '\r' '\n' < "$1" | awk '
         {
@@ -26,10 +28,10 @@ parse_openssh_rate() {
                     v = $i; u = $i
                     sub(/[KMG]?B\/s$/, "", v)
                     sub(/^[0-9.]+/, "", u)
-                    if (u == "B/s") v /= 1024 * 1024
-                    else if (u == "KB/s") v /= 1024
-                    else if (u == "GB/s") v *= 1024
-                    rate = v
+                    if (u == "KB/s") v *= 1024
+                    else if (u == "MB/s") v *= 1024 * 1024
+                    else if (u == "GB/s") v *= 1024 * 1024 * 1024
+                    rate = v / 1000000
                 }
             }
         }
@@ -115,7 +117,26 @@ do_create_average() {
 
 
 do_create_plot() {
-    gnuplot -e "set title '$TITLE';set ylabel 'MB/s' rotate by 90;set xlabel 'File Size in Bytes';set grid; set format x \"%2.1t×10^{%L}\"; set term pngcairo enhanced;set output '$OUTPUT_FILE';plot '$LOG_FILE' using 1:2, '$AVERAGE_FILE' with lines lc rgb 'red' lw 2, '$COMPARE_TO' with lines lc rgb 'gold' lw 2"
+    gnuplot <<EOF
+set term pngcairo size 800,500
+set output '$OUTPUT_FILE'
+set title '$TITLE'
+set xlabel 'File size (bytes)'
+set ylabel 'MB/s (10^6 bytes/s)'
+set grid
+set logscale x 10
+set format x '%.0s%c'
+set xrange [${FILE_SIZES[0]} * 0.8:${FILE_SIZES[-1]} * 1.25]
+set yrange [0:*]
+set key top left
+set datafile separator ','
+plot '$LOG_FILE' using 1:2 with points pt 1 lc rgb '#9467bd' \\
+        title 'wolfSSH, each run', \\
+    '$AVERAGE_FILE' using 1:2 with linespoints lw 2 pt 7 lc rgb 'red' \\
+        title 'wolfSSH average', \\
+    '$COMPARE_TO' using 1:2 with linespoints lw 2 pt 7 lc rgb 'goldenrod' \\
+        title 'OpenSSH average'
+EOF
 }
 
 echo "Starting tests"

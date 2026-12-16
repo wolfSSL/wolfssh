@@ -89,14 +89,14 @@ jobs:
         uses: actions/cache/restore@v4
         with:
           path: wolfssh/openssh-average-upload.csv
-          key: openssh-average-upload.csv
+          key: openssh-average-upload-decimal-mb.csv
 
       - name: Get Saved OpenSSH Download Results
         id: cache-download
         uses: actions/cache/restore@v4
         with:
           path: wolfssh/openssh-average-download.csv
-          key: openssh-average-download.csv
+          key: openssh-average-download-decimal-mb.csv
 
       - name: Install gnuplot
         run: sudo apt-get install gnuplot
@@ -136,14 +136,14 @@ jobs:
         uses: actions/cache/save@v4
         with:
           path: wolfssh/openssh-average-upload.csv
-          key: openssh-average-upload.csv
+          key: openssh-average-upload-decimal-mb.csv
 
       - name: Save OpenSSH Download Results
         if: always() && steps.cache-download.outputs.cache-hit != 'true' && hashFiles('wolfssh/openssh-average-download.csv') != ''
         uses: actions/cache/save@v4
         with:
           path: wolfssh/openssh-average-download.csv
-          key: openssh-average-download.csv
+          key: openssh-average-download-decimal-mb.csv
 
       - name: Store Upload Speed PNG
         uses: actions/upload-artifact@v4
