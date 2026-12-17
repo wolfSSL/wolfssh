@@ -1268,6 +1268,7 @@ int wolfSSH_shutdown(WOLFSSH* ssh)
     int flushRet = WS_SUCCESS;
     int flushed = 0;
     WOLFSSH_CHANNEL* channel = NULL;
+    word32 channelId = 0;
 
     WLOG(WS_LOG_DEBUG, "Entering wolfSSH_shutdown()");
 
@@ -1289,6 +1290,16 @@ int wolfSSH_shutdown(WOLFSSH* ssh)
     /* The session channel is the head of the list. */
     if (ret == WS_SUCCESS) {
         channel = ssh->channelList;
+        channelId = channel->channel;
+    }
+
+    /* The peer closed it and it was kept only for unread data: the close is
+     * answered, so drop it, with whatever is unread, the way the close
+     * itself did before. */
+    if (channel != NULL && channel->closeRxd && !ssh->disconnected) {
+        WLOG(WS_LOG_DEBUG, "Channel closed by the peer, dropping unread data");
+        (void)ChannelRemove(ssh, channel->channel, WS_CHANNEL_ID_SELF);
+        channel = NULL;
     }
 
     /* Session already over. Drop the channel to skip the teardown sends
@@ -1364,6 +1375,19 @@ int wolfSSH_shutdown(WOLFSSH* ssh)
         /* The worker left output queued, so a write is still owed. */
         if (ret == WS_SUCCESS && wolfSSH_OutputPending(ssh)) {
             ret = WS_WANT_WRITE;
+        }
+    }
+
+    /* The worker above can take in the peer's CLOSE with unread data, which
+     * keeps the channel. The close is answered, so drop it here too. It is
+     * looked up again: a close with no unread data has removed it. */
+    if (channel != NULL) {
+        WOLFSSH_CHANNEL* kept = ChannelFind(ssh, channelId, WS_CHANNEL_ID_SELF);
+
+        if (kept != NULL && kept->closeRxd) {
+            WLOG(WS_LOG_DEBUG, "Channel closed by the peer, "
+                    "dropping unread data");
+            (void)ChannelRemove(ssh, channelId, WS_CHANNEL_ID_SELF);
         }
     }
 
@@ -1585,10 +1609,20 @@ int wolfSSH_stream_read(WOLFSSH* ssh, byte* buf, word32 bufSz)
     /* inputBuffer belongs to this channel; DoReceive() can retire it. */
     headId = ssh->channelList->channel;
 
-    /* Report the EOF only once the buffered data is drained. */
+    /* Report the EOF only once the buffered data is drained. A channel the
+     * peer closed is retired here once its extended data is read too. */
     if (inputBuffer->length - inputBuffer->idx == 0
             && ssh->channelList->eofRxd) {
+        /* Stderr the peer sent ahead of its close is reported first, so
+         * the caller reads it with wolfSSH_extended_data_read(). */
+        if (ssh->channelList->closeRxd
+                && ssh->channelList->extDataBuffer.length
+                   > ssh->channelList->extDataBuffer.idx) {
+            ssh->error = WS_EXTDATA;
+            return WS_EXTDATA;
+        }
         ssh->error = WS_EOF;
+        (void)ChannelRetireDrained(ssh, ssh->channelList);
         return WS_ERROR;
     }
 
@@ -1644,7 +1678,18 @@ int wolfSSH_stream_read(WOLFSSH* ssh, byte* buf, word32 bufSz)
                     break;
                 }
             }
-            /* Off the current head: DoReceive() may have retired the old. */
+            /* Off the current head: DoReceive() may have retired the old.
+             * Stderr on a head the peer closed comes ahead of the EOF, as at
+             * the top of this function. */
+            if (ssh->channelList != NULL && ssh->channelList->closeRxd
+                    && ssh->channelList->inputBuffer.length
+                       - ssh->channelList->inputBuffer.idx == 0
+                    && ssh->channelList->extDataBuffer.length
+                       > ssh->channelList->extDataBuffer.idx) {
+                ssh->error = WS_EXTDATA;
+                ret = WS_EXTDATA;
+                break;
+            }
             if (ssh->channelList == NULL
                     || (ssh->channelList->eofRxd
                         && ssh->channelList->inputBuffer.length
@@ -1841,6 +1886,12 @@ int wolfSSH_stream_send_eof(WOLFSSH* ssh)
         ret = WS_REKEYING;
     }
 
+    /* A channel the peer closed is kept only for its unread data. Its peer
+     * id is released, and the peer may give it to a new channel, so a send
+     * by that id would reach the new channel. RFC 4254 section 5.3. */
+    if (ret == WS_SUCCESS && ssh->channelList->closeRxd)
+        ret = WS_INVALID_CHANID;
+
     /* Same peer-id lookup as wolfSSH_ChannelSendEof(), so the same guard. */
     if (ret == WS_SUCCESS && !ssh->channelList->openConfirmed) {
         WLOG(WS_LOG_DEBUG, "Channel not confirmed yet.");
@@ -1871,6 +1922,12 @@ int wolfSSH_stream_exit(WOLFSSH* ssh, int status)
 
     if (ret == WS_SUCCESS && ssh->channelList == NULL)
         ret = WS_BAD_ARGUMENT;
+
+    /* A channel the peer closed is kept only for its unread data. Its peer
+     * id is released, and the peer may give it to a new channel, so a send
+     * by that id would reach the new channel. RFC 4254 section 5.3. */
+    if (ret == WS_SUCCESS && ssh->channelList->closeRxd)
+        ret = WS_INVALID_CHANID;
 
     if (ret == WS_SUCCESS)
         ret = SendChannelExit(ssh, ssh->channelList->peerChannel, status);
@@ -1972,6 +2029,8 @@ int wolfSSH_extended_data_read(WOLFSSH* ssh, byte* out, word32 outSz)
         return WS_BAD_ARGUMENT;
 
     bytesRxd = _ChannelReadExt(ssh->channelList, out, outSz);
+    /* A channel the peer closed goes once its data is read. */
+    ChannelMarkDrained(ssh->channelList);
 
     WLOG(WS_LOG_DEBUG, "Leaving wolfSSH_extended_data_read(), rxd = %d",
             bytesRxd);
@@ -4873,6 +4932,10 @@ int wolfSSH_worker(WOLFSSH* ssh, word32* channelId)
         return WS_FATAL_ERROR;
     }
 
+    /* Channels the peer closed whose data the reads by id have drained. */
+    if (ret == WS_SUCCESS)
+        ChannelRetirePending(ssh);
+
     /* Don't read while the output backlog is over the cap. */
     if (ret == WS_SUCCESS) {
         ret = HoldInputForBacklog(ssh);
@@ -5535,6 +5598,9 @@ int wolfSSH_ChannelIdRead(WOLFSSH* ssh, word32 channelId,
         return WS_INVALID_CHANID;
 
     bufSz = _ChannelRead(channel, buf, bufSz);
+    /* A channel the peer closed goes once it is drained, at the next
+     * wolfSSH_worker(): the caller may still use the channel. */
+    ChannelMarkDrained(channel);
 
     WLOG(WS_LOG_DEBUG, "Leaving wolfSSH_ChannelIdRead(), rxd = %d", bufSz);
     return bufSz;
@@ -5555,6 +5621,8 @@ int wolfSSH_ChannelRead(WOLFSSH_CHANNEL* channel, byte* buf, word32 bufSz)
     }
 
     bufSz = _ChannelRead(channel, buf, bufSz);
+    /* A channel the peer closed goes at the next worker once read. */
+    ChannelMarkDrained(channel);
 
     WLOG(WS_LOG_DEBUG, "Leaving wolfSSH_ChannelRead(), bytesRxd = %d",
             bufSz);
@@ -5579,6 +5647,9 @@ int wolfSSH_ChannelIdReadExt(WOLFSSH* ssh, word32 channelId,
         return WS_INVALID_CHANID;
 
     bytesRxd = _ChannelReadExt(channel, buf, bufSz);
+    /* A channel the peer closed goes once it is drained, at the next
+     * wolfSSH_worker(): the caller may still use the channel. */
+    ChannelMarkDrained(channel);
 
     WLOG(WS_LOG_DEBUG, "Leaving wolfSSH_ChannelIdReadExt(), rxd = %d",
             bytesRxd);
@@ -5599,6 +5670,8 @@ int wolfSSH_ChannelReadExt(WOLFSSH_CHANNEL* channel, byte* buf, word32 bufSz)
         return WS_BAD_ARGUMENT;
 
     bytesRxd = _ChannelReadExt(channel, buf, bufSz);
+    /* A channel the peer closed goes at the next worker once read. */
+    ChannelMarkDrained(channel);
 
     WLOG(WS_LOG_DEBUG, "Leaving wolfSSH_ChannelReadExt(), bytesRxd = %d",
             bytesRxd);
@@ -5693,6 +5766,12 @@ int wolfSSH_ChannelExit(WOLFSSH_CHANNEL* channel)
             SendAfterDisconnect(channel->ssh))
         ret = WS_FATAL_ERROR;
 
+    /* A channel the peer closed is kept only for its unread data. Its peer
+     * id is released, and the peer may give it to a new channel, so a send
+     * by that id would reach the new channel. RFC 4254 section 5.3. */
+    if (ret == WS_SUCCESS && channel->closeRxd)
+        ret = WS_INVALID_CHANID;
+
     /* Both sends address the peer id, 0 until the open is confirmed, so
      * this would tear down whichever channel holds 0. */
     if (ret == WS_SUCCESS && !channel->openConfirmed) {
@@ -5729,6 +5808,12 @@ int wolfSSH_ChannelSendEof(WOLFSSH_CHANNEL* channel)
         channel->ssh->error = WS_REKEYING;
         ret = WS_REKEYING;
     }
+
+    /* A channel the peer closed is kept only for its unread data. Its peer
+     * id is released, and the peer may give it to a new channel, so a send
+     * by that id would reach the new channel. RFC 4254 section 5.3. */
+    if (ret == WS_SUCCESS && channel->closeRxd)
+        ret = WS_INVALID_CHANID;
 
     /* peerChannel is 0 until the open is confirmed, and SendChannelEof()
      * resolves by peer id. */

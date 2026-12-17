@@ -4629,8 +4629,12 @@ WOLFSSH_CHANNEL* ChannelFind(WOLFSSH* ssh, word32 channel, byte peer)
         word32 listSz = ssh->channelListSz;
 
         while (list && listSz) {
+            /* A channel the peer closed is kept only for its unread data.
+             * Its peer id is released (RFC 4254 section 5.3): the peer may
+             * use it again, and nothing may be sent on it. */
             if (channel == ((peer == WS_CHANNEL_ID_PEER) ?
-                            list->peerChannel : list->channel)) {
+                            list->peerChannel : list->channel)
+                    && !(peer == WS_CHANNEL_ID_PEER && list->closeRxd)) {
                 findChannel = list;
                 break;
             }
@@ -4645,6 +4649,25 @@ WOLFSSH_CHANNEL* ChannelFind(WOLFSSH* ssh, word32 channel, byte peer)
 }
 
 
+/* Counts the channels the peer has not closed. A channel kept only for
+ * unread data after the peer's CLOSE is closed for the protocol. */
+static word32 ChannelsOpenCount(WOLFSSH* ssh)
+{
+    WOLFSSH_CHANNEL* list = ssh->channelList;
+    word32 listSz = ssh->channelListSz;
+    word32 count = 0;
+
+    while (list && listSz) {
+        if (!list->closeRxd)
+            count++;
+        list = list->next;
+        listSz--;
+    }
+
+    return count;
+}
+
+
 /* Sends that look up by peer channel id take the first match, so a live
  * peer id must name one channel. Unconfirmed channels have no peer id. */
 static int PeerChannelInUse(WOLFSSH* ssh, word32 peerChannelId)
@@ -4653,7 +4676,9 @@ static int PeerChannelInUse(WOLFSSH* ssh, word32 peerChannelId)
     word32 listSz = ssh->channelListSz;
 
     while (list && listSz) {
-        if (list->openConfirmed && list->peerChannel == peerChannelId)
+        /* A channel the peer closed no longer holds its peer id. */
+        if (list->openConfirmed && !list->closeRxd
+                && list->peerChannel == peerChannelId)
             return 1;
         list = list->next;
         listSz--;
@@ -5575,10 +5600,15 @@ int ChannelAppend(WOLFSSH* ssh, WOLFSSH_CHANNEL* channel)
         ssh->channelListSz = 1;
     }
     else {
-        WOLFSSH_CHANNEL* cur = ssh->channelList;
-        while (cur->next != NULL)
-            cur = cur->next;
-        cur->next = channel;
+        /* Open channels go ahead of the closed channels kept for their
+         * unread data, so the head of the list, which the stream calls use,
+         * is an open channel when there is one. */
+        WOLFSSH_CHANNEL** link = &ssh->channelList;
+
+        while (*link != NULL && !(*link)->closeRxd)
+            link = &(*link)->next;
+        channel->next = *link;
+        *link = channel;
         ssh->channelListSz++;
     }
 
@@ -9656,6 +9686,14 @@ int ChannelCreditWindow(WOLFSSH* ssh, WOLFSSH_CHANNEL* channel, word32 amount)
     if (total == 0)
         return WS_SUCCESS;
 
+    /* A channel the peer closed is only kept for its unread data: no message
+     * may follow the close (RFC 4254 section 5.3), and no more data comes, so
+     * the credit is dropped. */
+    if (channel->closeRxd) {
+        channel->pendingWindowAdjust = 0;
+        return WS_SUCCESS;
+    }
+
     /* The reads that drain what arrived before a disconnect still credit the
      * window locally, but the session is over and nothing more may go out.
      * Park the credit so the read reports its bytes, not a send failure. */
@@ -13420,7 +13458,7 @@ static int DoChannelOpen(WOLFSSH* ssh,
                     ret = WS_INVALID_CHANTYPE;
                     fail_reason = OPEN_ADMINISTRATIVELY_PROHIBITED;
                 }
-                else if (ssh->channelListSz >= 1) {
+                else if (ChannelsOpenCount(ssh) >= 1) {
                     ret = WS_INVALID_CHANID;
                     fail_reason = OPEN_ADMINISTRATIVELY_PROHIBITED;
                 }
@@ -13781,6 +13819,34 @@ static int DoChannelOpenFail(WOLFSSH* ssh,
 }
 
 
+/* Counts the channels the peer closed that are kept for their unread
+ * data. */
+static word32 ChannelsKeptCount(const WOLFSSH* ssh)
+{
+    const WOLFSSH_CHANNEL* list;
+    word32 count = 0;
+
+    for (list = ssh->channelList; list != NULL; list = list->next) {
+        if (list->closeRxd)
+            count++;
+    }
+    return count;
+}
+
+
+/* Inbound channel messages: a channel the peer closed is kept only for the
+ * application to read its data. Nothing may follow the peer's CLOSE
+ * (RFC 4254 section 5.3), so for a message from the peer it is not found. */
+static WOLFSSH_CHANNEL* ChannelFindOpen(WOLFSSH* ssh, word32 channelId)
+{
+    WOLFSSH_CHANNEL* channel = ChannelFind(ssh, channelId, WS_CHANNEL_ID_SELF);
+
+    if (channel != NULL && channel->closeRxd)
+        channel = NULL;
+    return channel;
+}
+
+
 static int DoChannelEof(WOLFSSH* ssh,
                         byte* buf, word32 len, word32* idx)
 {
@@ -13796,7 +13862,7 @@ static int DoChannelEof(WOLFSSH* ssh,
     if (ret == WS_SUCCESS) {
         *idx = begin;
 
-        channel = ChannelFind(ssh, channelId, WS_CHANNEL_ID_SELF);
+        channel = ChannelFindOpen(ssh, channelId);
         if (channel == NULL)
             ret = WS_INVALID_CHANID;
     }
@@ -13818,6 +13884,63 @@ static int DoChannelEof(WOLFSSH* ssh,
 }
 
 
+/* Returns 1 when the channel holds received data, or extended data, that
+ * the application has not read. */
+int ChannelHasUnreadData(const WOLFSSH_CHANNEL* channel)
+{
+    return channel != NULL
+        && (channel->inputBuffer.length > channel->inputBuffer.idx
+            || channel->extDataBuffer.length > channel->extDataBuffer.idx);
+}
+
+
+/* Removes a channel the peer closed once the application has read all of
+ * its data. Returns 1 when it was removed: channel is then freed. */
+int ChannelRetireDrained(WOLFSSH* ssh, WOLFSSH_CHANNEL* channel)
+{
+    if (ssh == NULL || channel == NULL || !channel->closeRxd
+            || ChannelHasUnreadData(channel))
+        return 0;
+
+    return ChannelRemove(ssh, channel->channel, WS_CHANNEL_ID_SELF)
+            == WS_SUCCESS;
+}
+
+
+/* Marks a channel the peer closed for removal once the application has read
+ * all of its data. The reads by channel id use this instead of removing it:
+ * the application may still hold a pointer to the channel, so it is removed
+ * by the next wolfSSH_worker(), the call that already retires channels. */
+void ChannelMarkDrained(WOLFSSH_CHANNEL* channel)
+{
+    if (channel != NULL && channel->closeRxd
+            && !ChannelHasUnreadData(channel))
+        channel->retirePending = 1;
+}
+
+
+/* Removes the channels marked by ChannelMarkDrained(). */
+void ChannelRetirePending(WOLFSSH* ssh)
+{
+    WOLFSSH_CHANNEL* list;
+    word32 listSz;
+
+    if (ssh == NULL)
+        return;
+
+    list = ssh->channelList;
+    listSz = ssh->channelListSz;
+    while (list != NULL && listSz > 0) {
+        WOLFSSH_CHANNEL* next = list->next;
+
+        if (list->retirePending)
+            (void)ChannelRemove(ssh, list->channel, WS_CHANNEL_ID_SELF);
+        list = next;
+        listSz--;
+    }
+}
+
+
 static int DoChannelClose(WOLFSSH* ssh,
                           byte* buf, word32 len, word32* idx)
 {
@@ -13833,7 +13956,7 @@ static int DoChannelClose(WOLFSSH* ssh,
     if (ret == WS_SUCCESS) {
         *idx = begin;
 
-        channel = ChannelFind(ssh, channelId, WS_CHANNEL_ID_SELF);
+        channel = ChannelFindOpen(ssh, channelId);
         if (channel == NULL)
             ret = WS_INVALID_CHANID;
     }
@@ -13860,8 +13983,36 @@ static int DoChannelClose(WOLFSSH* ssh,
     }
 
     /* Retire it once the close is bundled: a blocked flush belongs to the
-     * output buffer, not the channel. */
-    if (ret == WS_SUCCESS || ret == WS_WANT_WRITE) {
+     * output buffer, not the channel. Data the application has not read yet
+     * keeps the channel: the close can arrive while the application cannot
+     * read, for example during a key exchange, when the reads wait for the
+     * new keys. The reads retire it once it is drained. */
+    if ((ret == WS_SUCCESS || ret == WS_WANT_WRITE)
+            && ChannelHasUnreadData(channel)
+            && ChannelsKeptCount(ssh) < WOLFSSH_MAX_KEPT_CHANNELS) {
+        WOLFSSH_CHANNEL** link = &ssh->channelList;
+
+        channel->closeRxd = 1;
+        /* A closed channel gets no more data. */
+        channel->eofRxd = 1;
+        ret = WS_CHANNEL_CLOSED;
+        ssh->lastRxId = channelId;
+
+        /* Move it to the end of the list, behind the open channels: the
+         * stream calls use the head, and a session opened later must not
+         * wait for this data to be read. The data stays readable by
+         * channel ID, and by the stream calls once no channel is open. */
+        while (*link != NULL && *link != channel)
+            link = &(*link)->next;
+        if (*link == channel && channel->next != NULL) {
+            *link = channel->next;
+            while (*link != NULL)
+                link = &(*link)->next;
+            *link = channel;
+            channel->next = NULL;
+        }
+    }
+    else if (ret == WS_SUCCESS || ret == WS_WANT_WRITE) {
         int removeRet = ChannelRemove(ssh, channelId, WS_CHANNEL_ID_SELF);
 
         if (removeRet != WS_SUCCESS)
@@ -14294,7 +14445,7 @@ static int DoChannelRequest(WOLFSSH* ssh,
         return ret;
     }
     else {
-        channel = ChannelFind(ssh, channelId, WS_CHANNEL_ID_SELF);
+        channel = ChannelFindOpen(ssh, channelId);
         if (channel == NULL)
             ret = WS_INVALID_CHANID;
     }
@@ -14336,7 +14487,7 @@ static int DoChannelRequest(WOLFSSH* ssh,
              * before the handling below reads it. Gone, the request ends
              * here, and a wanted reply fails on the missing channel the
              * way one after a typed callback does. */
-            channel = ChannelFind(ssh, channelId, WS_CHANNEL_ID_SELF);
+            channel = ChannelFindOpen(ssh, channelId);
             if (channel == NULL) {
                 WLOG(WS_LOG_DEBUG,
                         "  channel request callback freed the channel.");
@@ -14566,7 +14717,7 @@ static int DoChannelSuccess(WOLFSSH* ssh, byte* buf, word32 len, word32* idx)
 
     if (ret == WS_SUCCESS) {
         *idx = begin;
-        channel = ChannelFind(ssh, channelId, WS_CHANNEL_ID_SELF);
+        channel = ChannelFindOpen(ssh, channelId);
         if (channel == NULL)
             ret = WS_INVALID_CHANID;
     }
@@ -14601,7 +14752,7 @@ static int DoChannelFailure(WOLFSSH* ssh, byte* buf, word32 len, word32* idx)
 
     if (ret == WS_SUCCESS) {
         *idx = begin;
-        channel = ChannelFind(ssh, channelId, WS_CHANNEL_ID_SELF);
+        channel = ChannelFindOpen(ssh, channelId);
         if (channel == NULL)
             ret = WS_INVALID_CHANID;
     }
@@ -14633,7 +14784,7 @@ static int DoChannelWindowAdjust(WOLFSSH* ssh,
     if (ret == WS_SUCCESS) {
         *idx = begin;
 
-        channel = ChannelFind(ssh, channelId, WS_CHANNEL_ID_SELF);
+        channel = ChannelFindOpen(ssh, channelId);
         if (channel == NULL)
             ret = WS_INVALID_CHANID;
         else {
@@ -14678,7 +14829,7 @@ static int DoChannelData(WOLFSSH* ssh,
     if (ret == WS_SUCCESS) {
         *idx = begin + dataSz;
 
-        channel = ChannelFind(ssh, channelId, WS_CHANNEL_ID_SELF);
+        channel = ChannelFindOpen(ssh, channelId);
         if (channel == NULL) {
             ret = WS_INVALID_CHANID;
         }
@@ -14763,7 +14914,7 @@ static int DoChannelExtendedData(WOLFSSH* ssh,
         ret = GetSize(&dataSz, buf, len, &begin);
 
     if (ret == WS_SUCCESS) {
-        channel = ChannelFind(ssh, channelId, WS_CHANNEL_ID_SELF);
+        channel = ChannelFindOpen(ssh, channelId);
         if (channel == NULL)
             ret = WS_INVALID_CHANID;
         else if (dataSz > channel->maxPacketSz)

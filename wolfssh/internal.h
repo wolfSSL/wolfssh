@@ -758,6 +758,12 @@ enum NameIdType {
      * OPEN_RESOURCE_SHORTAGE. Each channel holds a window-sized buffer. */
     #define WOLFSSH_MAX_CHANNELS 64
 #endif
+/* How many channels the peer closed are kept for the application to read
+ * their unread data. A close beyond this drops the channel and its data at
+ * once, so a peer cannot pile up closed channels. */
+#ifndef WOLFSSH_MAX_KEPT_CHANNELS
+    #define WOLFSSH_MAX_KEPT_CHANNELS 1
+#endif
 #if WOLFSSH_MAX_CHANNELS < 1
     #error "WOLFSSH_MAX_CHANNELS must be at least 1"
 #endif
@@ -1664,6 +1670,8 @@ struct WOLFSSH_CHANNEL {
     byte fwdSetupTxd : 1; /* a LOCAL_SETUP succeeded, a cleanup is owed */
     byte sessionGranted : 1; /* a shell, exec or subsystem request was
                               * answered CHANNEL_SUCCESS */
+    byte retirePending : 1; /* closed by the peer and drained by an ID read;
+                             * the next wolfSSH_worker() removes it */
     word32 channel;
     word32 windowSz;
     word32 maxPacketSz;
@@ -1718,6 +1726,10 @@ WOLFSSH_LOCAL void ChannelDelete(WOLFSSH_CHANNEL* channel, void* heap);
 WOLFSSH_LOCAL WOLFSSH_CHANNEL* ChannelFind(WOLFSSH* ssh, word32 channel,
         byte peer);
 WOLFSSH_LOCAL int ChannelRemove(WOLFSSH* ssh, word32 channel, byte peer);
+WOLFSSH_LOCAL int ChannelHasUnreadData(const WOLFSSH_CHANNEL* channel);
+WOLFSSH_LOCAL int ChannelRetireDrained(WOLFSSH* ssh, WOLFSSH_CHANNEL* channel);
+WOLFSSH_LOCAL void ChannelMarkDrained(WOLFSSH_CHANNEL* channel);
+WOLFSSH_LOCAL void ChannelRetirePending(WOLFSSH* ssh);
 WOLFSSH_LOCAL int ChannelPutData(WOLFSSH_CHANNEL* channel, byte* data,
         word32 dataSz);
 WOLFSSH_LOCAL int ChannelCreditWindow(WOLFSSH* ssh, WOLFSSH_CHANNEL* channel,
