@@ -80,6 +80,8 @@ jobs:
           '--enable-scp',
           '--enable-keyboard-interactive',
           '--enable-shell',
+          '--enable-sntrup761',
+          '--enable-sntrup761 --enable-smallstack',
         ]
     name: Build wolfssh
     runs-on: ${{ matrix.os }}

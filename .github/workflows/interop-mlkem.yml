@@ -76,6 +76,8 @@ jobs:
         config: [
           '',
           '--enable-smallstack',
+          '--enable-sntrup761',
+          '--enable-sntrup761 --enable-smallstack',
         ]
     runs-on: ubuntu-latest
     timeout-minutes: 4
@@ -114,3 +116,13 @@ jobs:
           mkdir -p /tmp/empty
           ${{ github.workspace }}/build-dir/sbin/sshd -p 22222 -o KbdInteractiveAuthentication=no -o PasswordAuthentication=no -o KexAlgorithms=mlkem768x25519-sha256
           ./examples/client/client -Y -u $USER -i $HOME/.ssh/id_ed25519 -j $HOME/.ssh/id_ed25519.pub -c "ls /"
+
+      - name: Run connect wolfSSH client to OpenSSH server test (sntrup761)
+        if: contains(matrix.config, '--enable-sntrup761')
+        working-directory: ./wolfssh/
+        run: |
+          for kex in sntrup761x25519-sha512 sntrup761x25519-sha512@openssh.com; do
+            ${{ github.workspace }}/build-dir/sbin/sshd -p 22223 -o KbdInteractiveAuthentication=no -o PasswordAuthentication=no -o KexAlgorithms=$kex -o PidFile=/tmp/sshd-sntrup.pid
+            ./examples/client/client -Y -u $USER -i $HOME/.ssh/id_ed25519 -j $HOME/.ssh/id_ed25519.pub -p 22223 -c "ls /"
+            kill $(cat /tmp/sshd-sntrup.pid)
+          done
