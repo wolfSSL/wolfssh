@@ -18123,6 +18123,221 @@ static void TestDisconnectDropsLateChannelData(void)
     wolfSSH_CTX_free(ctx);
 }
 
+
+/* The ways the application reads a channel that the peer closed. */
+#define CLOSE_READ_STREAM        0 /* wolfSSH_stream_read() */
+#define CLOSE_READ_STREAM_KEYING 1 /* the same, the close during a rekey */
+#define CLOSE_READ_CHANNEL_ID    2 /* wolfSSH_ChannelIdRead() */
+#define CLOSE_READ_SHUTDOWN      3 /* none: wolfSSH_shutdown() */
+#define CLOSE_READ_SHUTDOWN_LATE 4 /* none: the close arrives during
+                                    * wolfSSH_shutdown() */
+
+/* A CHANNEL_CLOSE that arrives before the application has read the data
+ * ahead of it keeps the channel until the data is read. During a key
+ * exchange the reads wait for the new keys, so the close is taken in by
+ * wolfSSH_worker() with the data still buffered; the close used to retire
+ * the channel and the data with it. */
+static void AssertCloseKeepsUnreadData(int mode)
+{
+    WOLFSSH_CTX* ctx;
+    WOLFSSH* ssh;
+    MemIo io;
+    byte in[128];
+    byte out[512];
+    byte buf[32];
+    word32 inSz;
+    word32 channelId;
+    const char* data = "remote output";
+    int dataSz = (int)WSTRLEN(data);
+
+    ctx = wolfSSH_CTX_new(WOLFSSH_ENDPOINT_CLIENT, NULL);
+    AssertNotNull(ctx);
+
+    wolfSSH_SetIORecv(ctx, MemRecv);
+    wolfSSH_SetIOSend(ctx, MemSend);
+
+    ssh = wolfSSH_new(ctx);
+    AssertNotNull(ssh);
+    AssertIntEQ(wolfSSH_SetHighwater(ssh, 0), WS_SUCCESS);
+    AddSessionChannel(ssh);
+    channelId = ssh->channelList->channel;
+    ssh->connectState = CONNECT_SERVER_USERAUTH_ACCEPT_DONE;
+    /* The data uses up the whole window, so reading it has credit to give
+     * back: the read must drop it, not send a WINDOW_ADJUST. */
+    ssh->channelList->windowSz = (word32)dataSz;
+
+    inSz = BuildChannelDataPacket(channelId, data, in, sizeof(in));
+    inSz += BuildChannelClosePacket(channelId, in + inSz, sizeof(in) - inSz);
+    MemIoInit(&io, in, inSz, out, sizeof(out));
+    wolfSSH_SetIOReadCtx(ssh, &io);
+    wolfSSH_SetIOWriteCtx(ssh, &io);
+
+    /* This side sent KEXINIT: the peer may still send channel data until it
+     * sees it. */
+    if (mode == CLOSE_READ_STREAM_KEYING)
+        ssh->isKeying = WOLFSSH_SELF_IS_KEYING;
+
+    if (mode == CLOSE_READ_SHUTDOWN_LATE) {
+        /* The first call sends the teardown, and its worker takes in the
+         * data. The second call's worker takes in the close, which keeps the
+         * channel for the data; the call drops it, as the close is
+         * answered. */
+        (void)wolfSSH_shutdown(ssh);
+        AssertNotNull(ssh->channelList);
+        AssertTrue(ssh->channelList->closeTxd);
+        AssertIntEQ(wolfSSH_shutdown(ssh), WS_CHANNEL_CLOSED);
+        AssertIntEQ(io.inOff, io.inSz);
+        AssertTrue(ssh->channelList == NULL);
+
+        wolfSSH_free(ssh);
+        wolfSSH_CTX_free(ctx);
+        return;
+    }
+
+    AssertIntEQ(DoReceive(ssh), WS_CHAN_RXD);
+    AssertIntEQ(DoReceive(ssh), WS_CHANNEL_CLOSED);
+    AssertIntEQ(io.inOff, io.inSz);
+
+    /* Kept, closed, with its data. */
+    AssertNotNull(ssh->channelList);
+    AssertIntEQ(ssh->channelList->channel, channelId);
+    AssertTrue(ssh->channelList->closeRxd);
+    AssertTrue(ssh->channelList->eofRxd);
+    AssertIntEQ(wolfSSH_ChannelGetEof(ssh->channelList), 1);
+    AssertIntEQ(ssh->channelList->windowSz, 0);
+
+    /* Its peer id is released, so nothing can be sent on it. */
+    AssertNull(ChannelFind(ssh, ssh->channelList->peerChannel,
+            WS_CHANNEL_ID_PEER));
+    if (mode == CLOSE_READ_STREAM) {
+        io.outSz = 0;
+        AssertIntEQ(wolfSSH_stream_exit(ssh, 0), WS_INVALID_CHANID);
+        AssertIntEQ(io.outSz, 0);
+    }
+
+    if (mode == CLOSE_READ_SHUTDOWN) {
+        /* Shutting down abandons the unread data: the close is answered, so
+         * nothing goes out and nothing is waited for. */
+        io.outSz = 0;
+        AssertIntEQ(wolfSSH_shutdown(ssh), WS_CHANNEL_CLOSED);
+        AssertTrue(ssh->channelList == NULL);
+        AssertIntEQ(io.outSz, 0);
+    }
+    else {
+        if (mode == CLOSE_READ_STREAM_KEYING) {
+            AssertIntEQ(wolfSSH_stream_read(ssh, buf, sizeof(buf)),
+                    WS_FATAL_ERROR);
+            AssertIntEQ(wolfSSH_get_error(ssh), WS_REKEYING);
+            AssertNotNull(ssh->channelList);
+            /* The new keys are in. */
+            ssh->isKeying = 0;
+        }
+
+        io.outSz = 0;
+        if (mode == CLOSE_READ_CHANNEL_ID) {
+            AssertIntEQ(wolfSSH_ChannelIdRead(ssh, channelId, buf,
+                    sizeof(buf)), dataSz);
+        }
+        else {
+            AssertIntEQ(wolfSSH_stream_read(ssh, buf, sizeof(buf)), dataSz);
+        }
+        AssertIntEQ(WMEMCMP(buf, data, dataSz), 0);
+        /* No WINDOW_ADJUST after the close, RFC 4254 section 5.3, though
+         * the read gave the window back locally. */
+        AssertIntEQ(io.outSz, 0);
+        AssertNotNull(ssh->channelList);
+        AssertIntEQ(ssh->channelList->windowSz, (word32)dataSz);
+
+        if (mode == CLOSE_READ_CHANNEL_ID) {
+            /* Drained. The caller may still hold the channel, so the next
+             * worker removes it, not the read. */
+            AssertTrue(ssh->channelList->retirePending);
+            (void)wolfSSH_worker(ssh, NULL);
+            AssertTrue(ssh->channelList == NULL);
+            AssertIntEQ(wolfSSH_ChannelIdRead(ssh, channelId, buf,
+                    sizeof(buf)), WS_INVALID_CHANID);
+            AssertIntEQ(io.outSz, 0);
+        }
+        else {
+            AssertNotNull(ssh->channelList);
+            AssertIntEQ(ssh->channelList->pendingWindowAdjust, 0);
+            /* The EOF, then the channel is gone. */
+            AssertIntEQ(wolfSSH_stream_read(ssh, buf, sizeof(buf)),
+                    WS_ERROR);
+            AssertIntEQ(wolfSSH_get_error(ssh), WS_EOF);
+            AssertTrue(ssh->channelList == NULL);
+        }
+    }
+
+    wolfSSH_free(ssh);
+    wolfSSH_CTX_free(ctx);
+}
+
+static void TestCloseKeepsUnreadData(void)
+{
+    AssertCloseKeepsUnreadData(CLOSE_READ_STREAM);
+    AssertCloseKeepsUnreadData(CLOSE_READ_STREAM_KEYING);
+    AssertCloseKeepsUnreadData(CLOSE_READ_CHANNEL_ID);
+    AssertCloseKeepsUnreadData(CLOSE_READ_SHUTDOWN);
+    AssertCloseKeepsUnreadData(CLOSE_READ_SHUTDOWN_LATE);
+}
+
+#if !defined(NO_WOLFSSH_SERVER) && WOLFSSH_MAX_CHANNELS >= 2
+/* A channel the peer closed and that is kept only for its unread data no
+ * longer holds its peer id: after both CLOSE messages the peer may use the id
+ * again (RFC 4254 section 5.3). A new open with that id is accepted, not
+ * taken as a duplicate, and peer-id lookups find the new channel. */
+static void TestClosedChannelReleasesPeerId(void)
+{
+    ChannelOpenHarness harness;
+    WOLFSSH_CHANNEL* kept;
+    WOLFSSH_CHANNEL* found;
+    byte in[128];
+    byte unread[] = "unread";
+    word32 inSz;
+    int ret;
+
+    inSz = BuildChannelOpenPacket("session", 7, 0x4000, 0x8000,
+            NULL, 0, in, sizeof(in));
+    InitChannelOpenHarness(&harness, in, inSz);
+
+    AddSessionChannel(harness.ssh);
+    kept = harness.ssh->channelList;
+    kept->peerChannel = 7;
+    AssertIntEQ(ChannelPutData(kept, unread, (word32)sizeof(unread)),
+            WS_SUCCESS);
+    kept->closeRxd = 1;
+    kept->closeTxd = 1;
+    kept->eofRxd = 1;
+
+    ret = DoReceive(harness.ssh);
+    AssertTrue(ret >= WS_SUCCESS);
+    AssertFalse(harness.ssh->disconnected);
+    AssertIntEQ(ParseMsgId(harness.io.out, harness.io.outSz),
+            MSGID_CHANNEL_OPEN_CONF);
+    AssertIntEQ(harness.ssh->channelListSz, 2);
+
+    found = ChannelFind(harness.ssh, 7, WS_CHANNEL_ID_PEER);
+    AssertNotNull(found);
+    AssertTrue(found != kept);
+    /* The kept channel still has its data. */
+    AssertTrue(ChannelHasUnreadData(kept));
+    /* The open channel is at the head, for the stream calls. */
+    AssertTrue(harness.ssh->channelList == found);
+
+    /* Teardown of the kept channel must not reach the new one by the
+     * reused peer id. */
+    harness.io.outSz = 0;
+    AssertIntEQ(wolfSSH_ChannelExit(kept), WS_INVALID_CHANID);
+    AssertIntEQ(wolfSSH_ChannelSendEof(kept), WS_INVALID_CHANID);
+    AssertIntEQ(harness.io.outSz, 0);
+    AssertFalse(found->closeTxd);
+    AssertFalse(found->eofTxd);
+
+    FreeChannelOpenHarness(&harness);
+}
+#endif /* !NO_WOLFSSH_SERVER && WOLFSSH_MAX_CHANNELS >= 2 */
+
 /* disconnectTxd means "a flush is owed", not "a disconnect was sent". Once
  * ours has gone out, a teardown call must not push whatever the internal
  * senders queued behind it. */
@@ -27760,6 +27975,10 @@ int main(int argc, char** argv)
     TestDisconnectSilencesInboundReplies();
     TestDisconnectKeepsStreamInStep();
     TestDisconnectDropsLateChannelData();
+    TestCloseKeepsUnreadData();
+#if !defined(NO_WOLFSSH_SERVER) && WOLFSSH_MAX_CHANNELS >= 2
+    TestClosedChannelReleasesPeerId();
+#endif
     TestDisconnectQuietWindowAdjust();
     TestDisconnectBlocksChannelAndFwdSends();
     TestStreamExitReportsDisconnect();

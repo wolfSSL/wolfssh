@@ -3620,10 +3620,13 @@ static int SHELL_Subsystem(WOLFSSHD_CONNECTION* conn, WOLFSSH* ssh,
                     /* Arrival only; the drain below owns the read. */
                 }
                 else if (cnt_r == WS_CHANNEL_CLOSED) {
-                    /* The channel is retired, so nothing more can reach the
-                     * child and the drain below is skipped on this pass.
-                     * Close its stdin here or it blocks forever on input
-                     * that cannot come. */
+                    /* The peer closed the channel, so nothing more can
+                     * reach the child, and the drain below is skipped on
+                     * this pass. The library keeps the channel while it
+                     * holds unread data: with a pipe that data is dropped,
+                     * since stdin is closed here; with a pty, a later pass
+                     * can still hand it to the shell. Close the pipe here or
+                     * the child blocks forever on input that cannot come. */
                     if (stdinPipe[1] != -1 && (!ptyReq || forcedCmd)) {
                         close(stdinPipe[1]);
                         stdinPipe[1] = -1;
@@ -3729,8 +3732,9 @@ static int SHELL_Subsystem(WOLFSSHD_CONNECTION* conn, WOLFSSH* ssh,
             /* Peer done sending: close the child's stdin, but only once what
              * it already sent has been handed over. Closing early drops it
              * and the next write lands on fd -1. A channel that is gone is
-             * the peer being done too -- DoChannelClose() retires it, and the
-             * id was validated at entry, so a miss here cannot mean a wrong
+             * the peer being done too -- DoChannelClose() retires it, or a
+             * read retires it once its data is drained -- and the id was
+             * validated at entry, so a miss here cannot mean a wrong
              * id. Leaving the pipe open then would block the child forever on
              * a stdin nothing will ever close. */
             if (stdinPipe[1] != -1 && (!ptyReq || forcedCmd)) {
