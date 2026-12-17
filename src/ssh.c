@@ -1312,6 +1312,13 @@ int wolfSSH_shutdown(WOLFSSH* ssh)
     else if (flushed && ssh->error == WS_WANT_WRITE)
         ssh->error = WS_SUCCESS;
 
+    /* A key exchange asked for and not started is held while the channel
+     * teardown runs, also one that the teardown sends or the worker runs
+     * below ask for: none starts in the middle of the close. The end of
+     * this call decides whether it stays. */
+    if (channel != NULL)
+        ssh->rekeyHold = 1;
+
     /* if channel close was not already sent then send it */
     if (channel != NULL && !channel->closeTxd) {
        if (ret == WS_SUCCESS) {
@@ -1378,6 +1385,28 @@ int wolfSSH_shutdown(WOLFSSH* ssh)
                     (ret == WS_SUCCESS || ret == WS_CHANNEL_CLOSED))))
         ret = flushRet;
 
+    /* A session that goes on with another open channel keeps the held key
+     * exchange for its next worker, read or send: a highwater mark that
+     * asked for it does not ask again under the same keys. Otherwise the
+     * session is ending, and the request is dropped. */
+    if (ssh != NULL && ssh->rekeyHold) {
+        WOLFSSH_CHANNEL* other = NULL;
+
+        ssh->rekeyHold = 0;
+        if (!ssh->disconnected && !ssh->isKeying) {
+            for (other = ssh->channelList; other != NULL;
+                    other = other->next) {
+                if (!other->closeTxd)
+                    break;
+            }
+        }
+        if (other == NULL && ssh->rekeyTrigger) {
+            ssh->rekeyTrigger = 0;
+            /* A later channel open re-arms the highwater marks. */
+            ssh->rekeyRearm = 1;
+        }
+    }
+
     WLOG(WS_LOG_DEBUG, "Leaving wolfSSH_shutdown(), ret = %d", ret);
     return ret;
 }
@@ -1400,9 +1429,12 @@ int wolfSSH_TriggerKeyExchange(WOLFSSH* ssh)
         WLOG(WS_LOG_DEBUG, "Key exchange in progress, not starting another");
     }
     else if (ret == WS_SUCCESS) {
-        ret = SendKexInit(ssh);
-        if (ret != WS_SUCCESS)
-            ssh->error = ret;
+        /* Only record the request. The next wolfSSH_worker(),
+         * wolfSSH_stream_read() or channel data send sends the KEXINIT,
+         * never from inside wolfSSH_SendPacket(). So a highwater callback,
+         * which runs inside it, can call this function without reentering
+         * the send path. */
+        ssh->rekeyTrigger = 1;
     }
 
     WLOG(WS_LOG_DEBUG, "Leaving wolfSSH_TriggerKeyExchange(), ret = %d", ret);
@@ -1478,6 +1510,46 @@ static void _BufferTake(WOLFSSH_BUFFER* buffer, byte* out, word32 sz)
 }
 
 
+/* Starts a key exchange that wolfSSH_TriggerKeyExchange() asked for, after a
+ * receive or flush that returned ret, and returns what the call reports.
+ * *kexOut gets the KEXINIT send status. A receive that failed for good ends
+ * the pass with its own error, so the request waits. A KEXINIT that would
+ * block: when a flush follows in the same call, that flush reports the write
+ * and the receive's event code stays in ssh->error; when none follows,
+ * ssh->error is WS_WANT_WRITE, and a WS_SUCCESS return becomes WS_WANT_WRITE.
+ * A send that fails outright takes the return, as the worker's flush does,
+ * except over WS_CHANNEL_CLOSED and WS_FATAL_ERROR, which keep it with the
+ * send's error in ssh->error. */
+static int StartTriggeredKex(WOLFSSH* ssh, int ret, int flushFollows,
+        int* kexOut)
+{
+    int rxErr;
+    int kexRet;
+
+    *kexOut = WS_SUCCESS;
+    if (ssh == NULL || ssh->disconnected || !ssh->rekeyTrigger)
+        return ret;
+    if (ret == WS_FATAL_ERROR && ssh->error != WS_WANT_READ)
+        return ret;
+
+    rxErr = ssh->error;
+    kexRet = SendTriggeredKexInit(ssh);
+    *kexOut = kexRet;
+    if (kexRet == WS_WANT_WRITE) {
+        if (flushFollows) {
+            ssh->error = rxErr;
+            return ret;
+        }
+        ssh->error = WS_WANT_WRITE;
+        return (ret == WS_SUCCESS) ? WS_WANT_WRITE : ret;
+    }
+    if (kexRet != WS_SUCCESS && ret != WS_CHANNEL_CLOSED
+            && ret != WS_FATAL_ERROR)
+        return kexRet;
+    return ret;
+}
+
+
 /* Wrapper function for ease of use to get data after it has been decrypted from
  * the SSH connection. This function handles low level operations in addition to
  * the read, such as window adjustment and high water checking.
@@ -1520,6 +1592,14 @@ int wolfSSH_stream_read(WOLFSSH* ssh, byte* buf, word32 bufSz)
         return WS_ERROR;
     }
 
+    /* A started key exchange is reported as WS_REKEYING below. */
+    {
+        int kexRet = SendTriggeredKexInit(ssh);
+
+        if (kexRet != WS_SUCCESS && kexRet != WS_WANT_WRITE)
+            return WS_FATAL_ERROR;
+    }
+
     /* See wolfSSH_stream_peek(): a disconnect ends a rekey that can no
      * longer finish, so it outranks it here too. */
     if (ssh->isKeying && !ssh->disconnected) {
@@ -1547,6 +1627,23 @@ int wolfSSH_stream_read(WOLFSSH* ssh, byte* buf, word32 bufSz)
             if (ret != WS_SUCCESS)
                 break;
             ret = DoReceive(ssh);
+            /* A receive that passed a highwater mark asks for a key
+             * exchange: start it now, as the worker does. It holds the
+             * copy below, as one the peer starts does. No flush follows
+             * here: a failed or blocked start is reported as the top of
+             * this function reports one. Data stays buffered. */
+            {
+                int kexRet;
+
+                ret = StartTriggeredKex(ssh, ret, 0, &kexRet);
+                /* Stderr is reported once: keep it, as the worker does,
+                 * with WS_WANT_WRITE in ssh->error. */
+                if (kexRet != WS_SUCCESS
+                        && !(kexRet == WS_WANT_WRITE && ret == WS_EXTDATA)) {
+                    ret = WS_FATAL_ERROR;
+                    break;
+                }
+            }
             /* Off the current head: DoReceive() may have retired the old. */
             if (ssh->channelList == NULL
                     || (ssh->channelList->eofRxd
@@ -4785,9 +4882,30 @@ int wolfSSH_worker(WOLFSSH* ssh, word32* channelId)
         }
     }
 
+    /* Start a key exchange that wolfSSH_TriggerKeyExchange() asked for. A
+     * queued KEXINIT goes out with the flush below. */
+    if (ret == WS_SUCCESS) {
+        ret = SendTriggeredKexInit(ssh);
+        if (ret == WS_WANT_WRITE)
+            ret = WS_SUCCESS;
+        else if (ret != WS_SUCCESS) {
+            WLOG(WS_LOG_DEBUG, "Leaving wolfSSH_worker(), ret = %d", ret);
+            return ret;
+        }
+    }
+
     /* Always service inbound data first so window updates can unblock sends. */
     if (ret == WS_SUCCESS) {
         ret = DoReceive(ssh);
+    }
+
+    /* A received packet that passed a highwater mark, or a reply DoReceive()
+     * sent, can ask for a key exchange: start it in this pass. Its status
+     * does not displace the receive's; the flush below reports the write. */
+    {
+        int kexRet;
+
+        ret = StartTriggeredKex(ssh, ret, 1, &kexRet);
     }
 
     /* Flush queued output whatever DoReceive() made of the socket, since an
@@ -4817,6 +4935,16 @@ int wolfSSH_worker(WOLFSSH* ssh, word32* channelId)
             /* The reply DoReceive() could not send has now gone out. */
             ret = WS_SUCCESS;
         }
+    }
+
+    /* The flush above can pass a transmit mark and ask for a key exchange:
+     * start it in this pass too, once the flush has gone out whole. */
+    if (ssh != NULL && sendRet == WS_SUCCESS && ssh->rekeyTrigger) {
+        int kexRet;
+
+        ret = StartTriggeredKex(ssh, ret, 0, &kexRet);
+        if (kexRet == WS_WANT_WRITE)
+            sendRet = WS_WANT_WRITE; /* the KEXINIT is queued: write owed */
     }
 
     /* WS_EXTDATA and WS_EOF report the channel too, so a multi-channel caller

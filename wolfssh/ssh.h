@@ -126,7 +126,9 @@ WOLFSSH_API int wolfSSH_OutputPending(const WOLFSSH* ssh);
 
 /* Returns nonzero during a key exchange, the first one included, and 0
  * otherwise or when ssh is NULL. Only NEWKEYS from both sides clears it, so
- * it stays set after a failed exchange: end a loop on wolfSSH_worker(). */
+ * it stays set after a failed exchange: end a loop on wolfSSH_worker().
+ * A key exchange that wolfSSH_TriggerKeyExchange() asked for counts only
+ * once its KEXINIT is sent. */
 WOLFSSH_API int wolfSSH_RekeyPending(const WOLFSSH* ssh);
 
 WOLFSSH_API int wolfSSH_set_fd(WOLFSSH* ssh, WS_SOCKET_T fd);
@@ -136,7 +138,9 @@ WOLFSSH_API int wolfSSH_SetFilesystemHandle(WOLFSSH* ssh, void* handle);
 WOLFSSH_API void* wolfSSH_GetFilesystemHandle(WOLFSSH* ssh);
 
 /* data high water mark functions (RFC 4253 Sec 9). A NULL callback uses
- * the default, which starts a key exchange. */
+ * the default, which asks for a key exchange with
+ * wolfSSH_TriggerKeyExchange(). The callback runs inside a send or a
+ * receive. */
 typedef int (*WS_CallbackHighwater)(byte side, void* ctx);
 WOLFSSH_API void wolfSSH_SetHighwaterCb(WOLFSSH_CTX* ctx, word32 level,
         WS_CallbackHighwater cb);
@@ -374,8 +378,9 @@ DEPRECATED WOLFSSH_API int wolfSSH_ChannelGetFwdFd(
  *
  * WS_WANT_WRITE means the request is framed and goes out on the next flush,
  * with the forward registered. So does an error reported after the request
- * reached the peer: the rekey a send can trigger runs once the last byte is
- * out and fails here. Retrying then is a repeat setup, which is harmless. Only
+ * reached the peer: the highwater callback a send can fire runs once the last
+ * byte is out, and its error is reported here. Retrying then is a repeat
+ * setup, which is harmless. Only
  * an error that kept the request off the wire leaves nothing registered.
  *
  * Cancel takes the port the peer bound, which after a port-0 request is the
@@ -1030,9 +1035,18 @@ WOLFSSH_API int wolfSSH_stream_exit(WOLFSSH* ssh, int status);
  * (the peer's CHANNEL_CLOSE) is discarded with it. */
 WOLFSSH_API int wolfSSH_extended_data_read(WOLFSSH* ssh, byte* out,
         word32 outSz);
-/* Starts a key exchange. A clean start leaves ssh->error alone; only a
- * failure records its code there. While a key exchange is already in
- * progress this is a no-op that returns WS_SUCCESS without sending. */
+/* Asks for a key exchange. It sends nothing, so it is safe to call from a
+ * highwater callback. The next wolfSSH_worker(), wolfSSH_stream_read() or
+ * channel data send sends the KEXINIT; a failure there is reported by that
+ * call. wolfSSH_RekeyPending() is set only once the KEXINIT is sent. To run
+ * the exchange now, call wolfSSH_worker() once, which sends the KEXINIT, and
+ * then again while wolfSSH_RekeyPending() is set. wolfSSH_shutdown() does
+ * not start a request while it tears the channel down. It keeps the request
+ * for the next call while another channel is still open, and drops it
+ * otherwise.
+ * Returns WS_SUCCESS and leaves ssh->error alone, also while a key exchange
+ * is already in progress (then it is a no-op). On a disconnected session it
+ * returns WS_FATAL_ERROR with WS_DISCONNECT in ssh->error. */
 WOLFSSH_API int wolfSSH_TriggerKeyExchange(WOLFSSH* ssh);
 /* Sends an SSH_MSG_IGNORE carrying buf. A NULL buf with a zero bufSz sends
  * 128 zero bytes instead. A bufSz whose packet, with worst-case padding and
