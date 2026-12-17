@@ -26,6 +26,11 @@ src_libwolfssh_la_SOURCES += src/keygen.c
 src_libwolfssh_test_la_SOURCES += src/keygen.c
 endif
 
+if BUILD_SNTRUP761
+src_libwolfssh_la_SOURCES += src/sntrup761.c
+src_libwolfssh_test_la_SOURCES += src/sntrup761.c
+endif
+
 if BUILD_SCP
 src_libwolfssh_la_SOURCES += src/wolfscp.c
 src_libwolfssh_test_la_SOURCES += src/wolfscp.c
