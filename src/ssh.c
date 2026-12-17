@@ -1322,11 +1322,7 @@ int wolfSSH_shutdown(WOLFSSH* ssh)
        if (ret == WS_SUCCESS ||
                (ret != WS_BAD_ARGUMENT && ssh->error == WS_WANT_WRITE)) {
            ret = SendChannelExit(ssh, channel->peerChannel,
-           #if defined(WOLFSSH_TERM) || defined(WOLFSSH_SHELL)
-               ssh->exitStatus);
-           #else
-               0);
-           #endif
+                   ssh->exitStatus);
        }
 
        /* continue on success and in case where queueing up send packets */
@@ -2060,7 +2056,6 @@ void wolfSSH_SetTerminalResizeCtx(WOLFSSH* ssh, void* usrCtx)
 #endif
 
 
-#if defined(WOLFSSH_TERM) || defined(WOLFSSH_SHELL)
 /* returns the exit status captured from the connection if any */
 int wolfSSH_GetExitStatus(WOLFSSH* ssh)
 {
@@ -2085,7 +2080,6 @@ int wolfSSH_SetExitStatus(WOLFSSH* ssh, word32 exitStatus)
     ssh->exitStatus = exitStatus;
     return WS_SUCCESS;
 }
-#endif
 
 
 /* Used to set the channel request type sent in wolfSSH connect. The default

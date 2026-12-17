@@ -1539,9 +1539,7 @@ static THREAD_RETURN WOLFSSH_THREAD wolfSSH_Client(void* args)
     }
     WCLOSESOCKET(sockFd);
 
-#if defined(WOLFSSH_TERM) || defined(WOLFSSH_SHELL)
     ((func_args*)args)->return_code = wolfSSH_GetExitStatus(ssh);
-#endif
     if (ioErr != 0 && ((func_args*)args)->return_code == 0) {
         ((func_args*)args)->return_code = 1;
     }
@@ -1550,11 +1548,9 @@ static THREAD_RETURN WOLFSSH_THREAD wolfSSH_Client(void* args)
     wolfSSH_CTX_free(ctx);
     if ((ret != WS_SUCCESS && ret != WS_SOCKET_ERROR_E) || ioErr != 0) {
         WLOG(WS_LOG_DEBUG, "Closing client stream failed");
-    #if defined(WOLFSSH_TERM) || defined(WOLFSSH_SHELL)
         /* override return value, do not want to return success if connection
          * close failed */
         ((func_args*)args)->return_code = 1;
-    #endif
     }
 
     ClientFreeBuffers();

@@ -11226,8 +11226,7 @@ done:
     return result;
 }
 
-#if defined(WOLFSSH_TEST_INTERNAL) && \
-    (defined(WOLFSSH_TERM) || defined(WOLFSSH_SHELL))
+#ifdef WOLFSSH_TEST_INTERNAL
 /* Builds a plaintext CHANNEL_REQUEST exit-status packet into pkt (needs 40
  * bytes), returning its size. */
 static word32 BuildExitStatusPacket(byte* pkt, word32 channelId,
@@ -13370,7 +13369,6 @@ static int test_DoChannelRequest(void)
      * even if the wire wantReply byte is 1. DoChannelRequest overrides
      * wantReply=0 for these types, so no CHANNEL_SUCCESS/FAILURE packet
      * should be emitted. */
-#if defined(WOLFSSH_TERM) || defined(WOLFSSH_SHELL)
     {
         static const byte payExitStatus[] = {
             0x00,0x00,0x00,0x00,              /* channelId = 0        */
@@ -13426,7 +13424,6 @@ static int test_DoChannelRequest(void)
             }
         }
     }
-#endif /* WOLFSSH_TERM || WOLFSSH_SHELL */
 
     /* RFC 4254 sec 6.7: window-change must not send a reply even if the
      * wire wantReply byte is 1. No pty-req has been seen on this channel
@@ -31363,8 +31360,7 @@ int wolfSSH_UnitTest(int argc, char** argv)
     printf("WaitForChannelCloseSessionOver: %s\n",
            (unitResult == 0 ? "SUCCESS" : "FAILED"));
     testResult = testResult || unitResult;
-#if defined(WOLFSSH_TEST_INTERNAL) && \
-    (defined(WOLFSSH_TERM) || defined(WOLFSSH_SHELL))
+#ifdef WOLFSSH_TEST_INTERNAL
     unitResult = test_WaitForChannelCloseKeepsExitStatus();
     printf("WaitForChannelCloseKeepsExitStatus: %s\n",
            (unitResult == 0 ? "SUCCESS" : "FAILED"));

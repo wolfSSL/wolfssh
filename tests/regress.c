@@ -8841,7 +8841,6 @@ static void TestChannelReqCallbackKeepsTypeChecks(void)
 }
 #endif /* WOLFSSH_TERM */
 
-#if defined(WOLFSSH_TERM) || defined(WOLFSSH_SHELL)
 /* RFC 4254 sec 6.7 and 6.10 leave exit-status, exit-signal and
  * window-change unanswered. A peer that asks for a reply anyway still gets
  * none, whatever the generic callback decided. */
@@ -8905,7 +8904,6 @@ static void TestChannelReqCallbackKeepsNoReplyTypes(void)
     FreeChannelOpenHarness(&harness);
 #endif /* WOLFSSH_SHELL && WOLFSSH_TERM */
 }
-#endif /* WOLFSSH_TERM || WOLFSSH_SHELL */
 
 /* The generic global request callback sees the name, the type-specific
  * part and whether a reply is wanted, and its answer is the reply. Left
@@ -27343,9 +27341,7 @@ int main(int argc, char** argv)
 #ifdef WOLFSSH_TERM
     TestChannelReqCallbackKeepsTypeChecks();
 #endif
-#if defined(WOLFSSH_TERM) || defined(WOLFSSH_SHELL)
     TestChannelReqCallbackKeepsNoReplyTypes();
-#endif
     TestGlobalReqCallbackSettlesRequest();
     TestGlobalReqCallbackSeesWholeName();
     TestGlobalReqCallbackLeavesLegacyCallback();

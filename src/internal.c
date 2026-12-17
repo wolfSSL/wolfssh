@@ -14331,7 +14331,6 @@ static int DoChannelRequest(WOLFSSH* ssh,
         }
     }
 
-#if defined(WOLFSSH_TERM) || defined(WOLFSSH_SHELL)
     /* RFC 4254 sec 6.10: these are never answered, whatever the handling
      * below makes of them. Cleared here rather than in each branch, which
      * a refusal or a freed channel skips. */
@@ -14340,7 +14339,6 @@ static int DoChannelRequest(WOLFSSH* ssh,
                 || ChannelRequestIs(type, typeSz, "exit-signal"))) {
         wantReply = 0;
     }
-#endif
 #if defined(WOLFSSH_SHELL) && defined(WOLFSSH_TERM)
     /* RFC 4254 sec 6.7: the same for window-change. */
     if (ret == WS_SUCCESS
@@ -14464,7 +14462,6 @@ static int DoChannelRequest(WOLFSSH* ssh,
             }
         }
         #endif /* WOLFSSH_SHELL && WOLFSSH_TERM */
-        #if defined(WOLFSSH_TERM) || defined(WOLFSSH_SHELL)
         else if (ChannelRequestIs(type, typeSz, "exit-status")) {
             ret = GetUint32(&ssh->exitStatus, buf, len, &begin);
             WLOG(WS_LOG_AGENT, "Got exit status %u.", ssh->exitStatus);
@@ -14497,7 +14494,6 @@ static int DoChannelRequest(WOLFSSH* ssh,
                 ret = GetString(sig, &sigSz, buf, len, &begin);
             }
         }
-        #endif /* WOLFSSH_TERM or WOLFSSH_SHELL */
         #ifdef WOLFSSH_AGENT
         else if (ChannelRequestIs(type, typeSz, "auth-agent-req@openssh.com")) {
             WLOG(WS_LOG_AGENT, "  ssh-agent");

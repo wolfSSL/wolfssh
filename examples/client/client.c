@@ -1414,9 +1414,7 @@ THREAD_RETURN WOLFSSH_THREAD client_test(void* args)
         ret = waitRet;
     WCLOSESOCKET(sockFd);
 
-#if defined(WOLFSSH_TERM) || defined(WOLFSSH_SHELL)
     ((func_args*)args)->return_code = wolfSSH_GetExitStatus(ssh);
-#endif
 
     ClientFreeBuffers(pubKeyName, privKeyName, NULL);
     wolfSSH_free(ssh);
