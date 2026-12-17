@@ -315,6 +315,25 @@ extern "C" {
     #undef WOLFSSH_NO_CURVE25519_SHA256
     #define WOLFSSH_NO_CURVE25519_SHA256
 #endif
+/* sntrup761 is opt-in; error out if the build cannot support it. */
+#ifndef WOLFSSH_SNTRUP761
+    #undef WOLFSSH_NO_SNTRUP761X25519_SHA512
+    #define WOLFSSH_NO_SNTRUP761X25519_SHA512
+#endif
+#ifndef WOLFSSH_NO_SNTRUP761X25519_SHA512
+    #ifdef HAVE_FIPS
+        #error "WOLFSSH_SNTRUP761 is not available with a FIPS wolfSSL."
+    #endif
+    #ifndef HAVE_CURVE25519
+        #error "WOLFSSH_SNTRUP761 requires wolfSSL with Curve25519."
+    #endif
+    #ifndef WOLFSSL_SHA512
+        #error "WOLFSSH_SNTRUP761 requires wolfSSL with SHA-512."
+    #endif
+    #if !defined(WORD64_AVAILABLE) || defined(WC_16BIT_CPU)
+        #error "WOLFSSH_SNTRUP761 requires 64-bit types and a 32-bit int."
+    #endif
+#endif
 
 #if defined(WOLFSSH_NO_DH_GROUP1_SHA1) && \
     defined(WOLFSSH_NO_DH_GROUP14_SHA1) && \
@@ -327,6 +346,7 @@ extern "C" {
     defined(WOLFSSH_NO_NISTP256_MLKEM768_SHA256) && \
     defined(WOLFSSH_NO_NISTP384_MLKEM1024_SHA384) && \
     defined(WOLFSSH_NO_CURVE25519_MLKEM768_SHA256) && \
+    defined(WOLFSSH_NO_SNTRUP761X25519_SHA512) && \
     defined(WOLFSSH_NO_CURVE25519_SHA256)
     #error "You need at least one key agreement algorithm."
 #endif
@@ -340,6 +360,7 @@ extern "C" {
     defined(WOLFSSH_NO_NISTP256_MLKEM768_SHA256) && \
     defined(WOLFSSH_NO_NISTP384_MLKEM1024_SHA384) && \
     defined(WOLFSSH_NO_CURVE25519_MLKEM768_SHA256) && \
+    defined(WOLFSSH_NO_SNTRUP761X25519_SHA512) && \
     defined(WOLFSSH_NO_CURVE25519_SHA256) && \
     !defined(WOLFSSH_NO_SHA1_SOFT_DISABLE)
     #error "The only key agreement algorithms left are soft-disabled. " \
@@ -594,6 +615,10 @@ enum {
 #ifndef WOLFSSH_NO_CURVE25519_MLKEM768_SHA256
     ID_CURVE25519_MLKEM768_SHA256,
 #endif
+#ifndef WOLFSSH_NO_SNTRUP761X25519_SHA512
+    ID_SNTRUP761X25519_SHA512,
+    ID_SNTRUP761X25519_SHA512_OPENSSH,
+#endif
 #ifndef WOLFSSH_NO_CURVE25519_SHA256
     ID_CURVE25519_SHA256,
     ID_CURVE25519_SHA256_LIBSSH,
@@ -819,6 +844,9 @@ enum NameIdType {
           !defined(WOLFSSH_NO_CURVE25519_MLKEM768_SHA256)
         /* Size of ML-KEM-768 ciphertext (1088) plus ECC/X25519 component. */
         #define KEX_F_SIZE 1300
+    #elif !defined(WOLFSSH_NO_SNTRUP761X25519_SHA512)
+        /* sntrup761 ciphertext (1039) plus X25519 public key (32). */
+        #define KEX_F_SIZE 1071
     #elif !defined(WOLFSSH_NO_DH_GROUP16_SHA512)
         #define KEX_F_SIZE (512 + 1)
     #else
@@ -846,6 +874,9 @@ enum NameIdType {
 #if !defined(WOLFSSH_NO_DH_GROUP16_SHA512) && KEX_F_SIZE < (512 + 1)
     #error "KEX_F_SIZE too small for DH group 16 (4096-bit p needs 513 bytes)"
 #endif
+#if !defined(WOLFSSH_NO_SNTRUP761X25519_SHA512) && KEX_F_SIZE < 1071
+    #error "KEX_F_SIZE too small for the sntrup761x25519 Q_S"
+#endif
 #ifndef MAX_KEX_KEY_SZ
     #ifndef WOLFSSH_NO_NISTP384_MLKEM1024_SHA384
         /* Private key size of ML-KEM 1024. Biggest artifact. */
@@ -854,6 +885,9 @@ enum NameIdType {
           !defined(WOLFSSH_NO_CURVE25519_MLKEM768_SHA256)
         /* Private key size of ML-KEM 768. Biggest artifact. */
         #define MAX_KEX_KEY_SZ 2400
+    #elif !defined(WOLFSSH_NO_SNTRUP761X25519_SHA512)
+        /* Private key size of sntrup761. Biggest artifact. */
+        #define MAX_KEX_KEY_SZ 1763
     #else
         /* This is based on the 8192-bit DH key that is the max size. */
         #define MAX_KEX_KEY_SZ (WOLFSSH_DEFAULT_GEXDH_MAX / 8)
@@ -877,6 +911,10 @@ enum NameIdType {
 #if (!defined(WOLFSSH_NO_NISTP256_MLKEM768_SHA256) || \
      !defined(WOLFSSH_NO_CURVE25519_MLKEM768_SHA256)) && MAX_KEX_KEY_SZ < 2400
     #error "MAX_KEX_KEY_SZ too small for the ML-KEM-768 private key"
+#endif
+/* The private key goes in x; Q_C (1190 bytes) goes in e. */
+#if !defined(WOLFSSH_NO_SNTRUP761X25519_SHA512) && MAX_KEX_KEY_SZ < 1763
+    #error "MAX_KEX_KEY_SZ too small for the sntrup761 private key"
 #endif
 #ifndef WOLFSSH_MR_ROUNDS
     #define WOLFSSH_MR_ROUNDS 8
@@ -1190,6 +1228,7 @@ typedef struct HandshakeInfo {
     byte useEcdh:1;
     byte useCurve25519:1;
     byte useMlKem:1;
+    byte useSntrup:1;
 #ifdef WOLFSSH_TPM
     byte useTpm:1;
 #endif
@@ -1202,11 +1241,15 @@ typedef struct HandshakeInfo {
         ecc_key ecc;
 #endif
 #if !defined(WOLFSSH_NO_CURVE25519_SHA256) || \
-    !defined(WOLFSSH_NO_CURVE25519_MLKEM768_SHA256)
+    !defined(WOLFSSH_NO_CURVE25519_MLKEM768_SHA256) || \
+    !defined(WOLFSSH_NO_SNTRUP761X25519_SHA512)
         curve25519_key curve25519;
 #endif
     } privKey;
 } HandshakeInfo;
+
+/* A hybrid KEM sends Q_C and Q_S, and hashes K, as strings, not mpints. */
+#define WS_KEX_HYBRID(hs) ((hs)->useMlKem || (hs)->useSntrup)
 
 #ifdef WOLFSSH_SFTP
 #define WOLFSSH_MAX_SFTPOFST 3
@@ -2081,6 +2124,23 @@ WOLFSSH_LOCAL int GenerateKey(byte hashId, byte keyId, byte* key,
 WOLFSSH_LOCAL int wcPrimeForId(byte id);
 #endif
 WOLFSSH_LOCAL enum wc_HashType HashForId(byte id);
+
+#ifndef WOLFSSH_NO_SNTRUP761X25519_SHA512
+/* sntrup761 KEM, src/sntrup761.c. Return WS_SUCCESS, WS_BAD_ARGUMENT,
+ * WS_MEMORY_E, or WS_CRYPTO_FAILED.
+ * Decapsulation does not fail on a bad ciphertext; it returns a pseudorandom
+ * shared secret (implicit rejection). */
+#define WS_SNTRUP761_PUBLIC_KEY_SIZE 1158
+#define WS_SNTRUP761_SECRET_KEY_SIZE 1763
+#define WS_SNTRUP761_CIPHERTEXT_SIZE 1039
+#define WS_SNTRUP761_SHARED_SECRET_SIZE 32
+WOLFSSH_LOCAL int wsSntrup761_MakeKey(byte* pk, byte* sk, WC_RNG* rng,
+        void* heap);
+WOLFSSH_LOCAL int wsSntrup761_Encapsulate(byte* ct, byte* ss, const byte* pk,
+        WC_RNG* rng, void* heap);
+WOLFSSH_LOCAL int wsSntrup761_Decapsulate(byte* ss, const byte* ct,
+        const byte* sk, void* heap);
+#endif
 #ifdef WOLFSSH_CERTS
 WOLFSSH_LOCAL byte CertTypeForId(byte id);
 #endif
@@ -2385,6 +2445,20 @@ enum WS_MessageIdLimits {
     !defined(WOLFSSH_NO_CURVE25519_MLKEM768_SHA256)
     WOLFSSH_API int wolfSSH_TestKeyAgreeEcdhMlKem_client(WOLFSSH* ssh,
             byte hashId, const byte* f, word32 fSz);
+#endif
+#ifndef WOLFSSH_NO_SNTRUP761X25519_SHA512
+    WOLFSSH_API int wolfSSH_TestKeyAgreeSntrup761X25519_client(WOLFSSH* ssh,
+            byte hashId, const byte* f, word32 fSz);
+    WOLFSSH_API int wolfSSH_TestKeyAgreeSntrup761X25519_server(WOLFSSH* ssh,
+            byte hashId, byte* f, word32* fSz);
+    WOLFSSH_API int wolfSSH_TestHashSntrup761X25519Secret(WOLFSSH* ssh,
+            byte hashId);
+    /* Take randomness from rand instead of an RNG, for known answers. */
+    WOLFSSH_API int wolfSSH_TestSntrup761MakeKey(byte* pk, byte* sk,
+            int (*rand)(void* ctx, byte* out, word32 sz), void* randCtx);
+    WOLFSSH_API int wolfSSH_TestSntrup761Encapsulate(byte* ct, byte* ss,
+            const byte* pk, int (*rand)(void* ctx, byte* out, word32 sz),
+            void* randCtx);
 #endif
 #ifndef WOLFSSH_NO_DH_GEX_SHA256
     WOLFSSH_API int wolfSSH_TestSendKexDhGexRequest(WOLFSSH* ssh);

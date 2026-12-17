@@ -75,6 +75,7 @@
     <ClCompile Include="..\..\..\src\ossh.c" />
     <ClCompile Include="..\..\..\src\pbkdf-bcrypt.c" />
     <ClCompile Include="..\..\..\src\port.c" />
+    <ClCompile Include="..\..\..\src\sntrup761.c" />
     <ClCompile Include="..\..\..\src\ssh.c" />
     <ClCompile Include="..\..\..\src\wolfscp.c" />
     <ClCompile Include="..\..\..\src\wolfsftp.c" />

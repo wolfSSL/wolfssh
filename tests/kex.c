@@ -142,7 +142,8 @@
 
     #if !defined(WOLFSSH_NO_DH_GROUP16_SHA512) \
         || !defined(WOLFSSH_NO_CURVE25519_MLKEM768_SHA256) \
-        || !defined(WOLFSSH_NO_NISTP384_MLKEM1024_SHA384)
+        || !defined(WOLFSSH_NO_NISTP384_MLKEM1024_SHA384) \
+        || !defined(WOLFSSH_NO_SNTRUP761X25519_SHA512)
 
         #define KEXTEST_AVAILABLE
     #endif
@@ -169,7 +170,7 @@ static int tsClientUserAuth(byte authType, WS_UserAuthData* authData, void* ctx)
 
 
 #define NUMARGS 12
-#define ARGLEN 32
+#define ARGLEN 64
 
 /*
  * Macro: ADD_ARG
@@ -507,6 +508,12 @@ int wolfSSH_KexTest(int argc, char** argv)
 #endif
 #if !defined(WOLFSSH_NO_NISTP384_MLKEM1024_SHA384)
     AssertIntEQ(wolfSSH_KexTest_Connect("mlkem1024nistp384-sha384"),
+            EXIT_SUCCESS);
+#endif
+#if !defined(WOLFSSH_NO_SNTRUP761X25519_SHA512)
+    AssertIntEQ(wolfSSH_KexTest_Connect("sntrup761x25519-sha512"),
+            EXIT_SUCCESS);
+    AssertIntEQ(wolfSSH_KexTest_Connect("sntrup761x25519-sha512@openssh.com"),
             EXIT_SUCCESS);
 #endif
 #ifndef WOLFSSH_NO_ED25519

@@ -934,7 +934,8 @@ static word32 LoadFileBuffer(const char* path, byte* buf, word32 bufSz)
 #define REGRESS_X25519_SZ 32U
 
 #if !defined(WOLFSSH_NO_CURVE25519_SHA256) || \
-    !defined(WOLFSSH_NO_CURVE25519_MLKEM768_SHA256)
+    !defined(WOLFSSH_NO_CURVE25519_MLKEM768_SHA256) || \
+    !defined(WOLFSSH_NO_SNTRUP761X25519_SHA512)
 #define REGRESS_X25519_LOW_ORDER
 /* Order-8 points that pass wc_curve25519_check_public(); each yields an
  * all-zero shared secret. */
@@ -2537,6 +2538,9 @@ static void TestKexSecretWipedPerKex(void)
 #ifndef WOLFSSH_NO_CURVE25519_MLKEM768_SHA256
         "mlkem768x25519-sha256",
 #endif
+#ifndef WOLFSSH_NO_SNTRUP761X25519_SHA512
+        "sntrup761x25519-sha512",
+#endif
         NULL
     };
     word32 i;
@@ -2832,6 +2836,46 @@ static void TestKexHybridReplyTruncatedFSendsDisconnect(void)
 }
 #endif /* REGRESS_HYBRID_KEX_ALGO */
 
+#ifndef WOLFSSH_NO_SNTRUP761X25519_SHA512
+/* RFC 9941 sec. 3: a Q_S or Q_C of the wrong length aborts with
+ * KEY_EXCHANGE_FAILED. */
+static void TestKexSntrupTruncatedSendsDisconnect(void)
+{
+    KexReplyHarness harness;
+    KexReplyRunResult result;
+
+    InitKexReplyHarnessKex(&harness, "sntrup761x25519-sha512",
+            REGRESS_DEFAULT_KEY_ALGO, REGRESS_DEFAULT_KEY_PATH, 1,
+            REGRESS_MUTATE_F_TRUNC, NULL, 0);
+    RunKexReplyHandshake(&harness, &result);
+
+    AssertIntEQ(harness.mutator.parseError, 0);
+    AssertIntEQ(harness.mutator.mutatedPackets, 1);
+    AssertFalse(result.clientSuccess);
+    AssertIntEQ(result.clientErr, WS_CRYPTO_FAILED);
+    AssertTrue(harness.clientIo.sawDisconnect);
+    AssertIntEQ(harness.clientIo.disconnectReason,
+            WOLFSSH_DISCONNECT_KEY_EXCHANGE_FAILED);
+    AssertTrue(KexSecretWiped(harness.client));
+    FreeKexReplyHarness(&harness);
+
+    InitKexReplyHarnessKex(&harness, "sntrup761x25519-sha512",
+            REGRESS_DEFAULT_KEY_ALGO, REGRESS_DEFAULT_KEY_PATH, 1,
+            REGRESS_MUTATE_E_TRUNC, NULL, 0);
+    RunKexReplyHandshake(&harness, &result);
+
+    AssertIntEQ(harness.mutator.parseError, 0);
+    AssertIntEQ(harness.mutator.mutatedPackets, 1);
+    AssertFalse(result.serverSuccess);
+    AssertIntEQ(result.serverErr, WS_CRYPTO_FAILED);
+    AssertTrue(harness.serverIo.sawDisconnect);
+    AssertIntEQ(harness.serverIo.disconnectReason,
+            WOLFSSH_DISCONNECT_KEY_EXCHANGE_FAILED);
+    AssertTrue(KexSecretWiped(harness.server));
+    FreeKexReplyHarness(&harness);
+}
+#endif /* !WOLFSSH_NO_SNTRUP761X25519_SHA512 */
+
 #ifdef REGRESS_X25519_LOW_ORDER
 /* A small-order X25519 share makes the receiver fail the KEX with
  * KEY_EXCHANGE_FAILED, whatever wolfSSL is linked. E_ mutates the client's
@@ -2876,6 +2920,9 @@ static void TestKexX25519LowOrderSendsDisconnect(void)
     #endif
     #ifndef WOLFSSH_NO_CURVE25519_MLKEM768_SHA256
         "mlkem768x25519-sha256",
+    #endif
+    #ifndef WOLFSSH_NO_SNTRUP761X25519_SHA512
+        "sntrup761x25519-sha512",
     #endif
     };
     word32 i, j;
@@ -28161,6 +28208,9 @@ int main(int argc, char** argv)
     #endif
     #ifdef REGRESS_HYBRID_KEX_ALGO
     TestKexHybridReplyTruncatedFSendsDisconnect();
+    #endif
+    #ifndef WOLFSSH_NO_SNTRUP761X25519_SHA512
+    TestKexSntrupTruncatedSendsDisconnect();
     #endif
     #ifdef REGRESS_X25519_LOW_ORDER
     TestKexX25519LowOrderSendsDisconnect();
