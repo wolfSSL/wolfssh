@@ -1995,8 +1995,8 @@ int wolfSSH_AGENT_SaveSessionBind(WOLFSSH* ssh,
     idx += LENGTH_SZ;
     WMEMCPY(msg + idx, sig, sigSz);
     idx += sigSz;
-    /* is_forwarding, for the relay */
-    msg[idx++] = 1;
+    /* is_forwarding, set per send */
+    msg[idx++] = 0;
 
     if (ssh->agentBindMsg != NULL) {
         WS_FORCEZERO(ssh->agentBindMsg, ssh->agentBindMsgSz);
@@ -2011,7 +2011,7 @@ int wolfSSH_AGENT_SaveSessionBind(WOLFSSH* ssh,
 
 /* Binds a new agent connection to the session. A refusal is not fatal, as
  * in OpenSSH. */
-static int AgentSessionBind(WOLFSSH* ssh)
+static int AgentSessionBind(WOLFSSH* ssh, byte isForwarding)
 {
     byte* rsp = NULL;
     word32 rspSz = 0;
@@ -2020,6 +2020,7 @@ static int AgentSessionBind(WOLFSSH* ssh)
     if (ssh->agentBindMsg == NULL)
         return WS_SUCCESS;
 
+    ssh->agentBindMsg[ssh->agentBindMsgSz - BOOLEAN_SZ] = isForwarding;
     ret = AgentWriteAll(ssh, ssh->agentBindMsg, ssh->agentBindMsgSz, NULL);
     if (ret == WS_SUCCESS)
         ret = AgentReadMessage(ssh, &rsp, &rspSz);
@@ -2053,7 +2054,7 @@ static int AgentConnect(WOLFSSH* ssh)
     }
 
     if (ret == WS_SUCCESS)
-        ret = AgentSessionBind(ssh);
+        ret = AgentSessionBind(ssh, 1);
 
     if (ret != WS_SUCCESS && setUp) {
         ssh->ctx->agentCb(WOLFSSH_AGENT_LOCAL_CLEANUP, ssh->agentCbCtx);
@@ -2447,6 +2448,11 @@ int wolfSSH_AGENT_SignRequest(WOLFSSH* ssh,
                 setUp = 1;
         }
     }
+
+    /* Userauth, not forwarded. Only a connection set up here is new; an
+     * agent refuses to bind one twice. */
+    if (ret == WS_SUCCESS && setUp)
+        ret = AgentSessionBind(ssh, 0);
 
     if (ret == WS_SUCCESS)
         ret = SendSignRequest(agent, digest, digestSz,
