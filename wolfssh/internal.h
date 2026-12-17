@@ -1616,9 +1616,7 @@ struct WOLFSSH {
     byte* modes;
     word32 modesSz;
 #endif
-#if defined(WOLFSSH_TERM) || defined(WOLFSSH_SHELL)
     word32 exitStatus;
-#endif
     void* keyingCompletionCtx;
 #ifdef WOLFSSH_KEYBOARD_INTERACTIVE
     WS_UserAuthData_Keyboard kbAuth;
