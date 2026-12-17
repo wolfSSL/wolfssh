@@ -2044,6 +2044,8 @@ WOLFSSH_LOCAL int SendChannelOpenFail(WOLFSSH* ssh, word32 channel,
 WOLFSSH_LOCAL int SendChannelEof(WOLFSSH* ssh, word32 peerChannelId);
 WOLFSSH_LOCAL int SendChannelEow(WOLFSSH* ssh, word32 peerChannelId);
 WOLFSSH_LOCAL int SendChannelClose(WOLFSSH* ssh, word32 peerChannelId);
+/* On a client, sends nothing and returns WS_SUCCESS: exit-status goes from
+ * server to client. RFC 4254 section 6.10. */
 WOLFSSH_LOCAL int SendChannelExit(WOLFSSH* ssh, word32 peerChannelId,
         int status);
 WOLFSSH_LOCAL int SendChannelData(WOLFSSH* ssh, word32 channelId,

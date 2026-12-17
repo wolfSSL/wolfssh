@@ -14627,8 +14627,20 @@ static int DoChannelRequest(WOLFSSH* ssh,
         }
         #endif /* WOLFSSH_SHELL && WOLFSSH_TERM */
         else if (ChannelRequestIs(type, typeSz, "exit-status")) {
-            ret = GetUint32(&ssh->exitStatus, buf, len, &begin);
-            WLOG(WS_LOG_AGENT, "Got exit status %u.", ssh->exitStatus);
+            word32 exitStatus;
+
+            ret = GetUint32(&exitStatus, buf, len, &begin);
+            /* RFC 4254 sec 6.10: the status of the command, which runs on
+             * the server. A server keeps the one its application set. */
+            if (ret == WS_SUCCESS
+                    && ssh->ctx->side == WOLFSSH_ENDPOINT_CLIENT) {
+                ssh->exitStatus = exitStatus;
+                WLOG(WS_LOG_AGENT, "Got exit status %u.", exitStatus);
+            }
+            else if (ret == WS_SUCCESS) {
+                WLOG(WS_LOG_DEBUG, "  exit-status received by a server, "
+                        "ignoring.");
+            }
         }
         else if (ChannelRequestIs(type, typeSz, "exit-signal")) {
             char sig[WOLFSSH_MAX_NAMESZ];
@@ -25050,6 +25062,13 @@ int SendChannelExit(WOLFSSH* ssh, word32 peerChannelId, int status)
         channel = ChannelFind(ssh, peerChannelId, WS_CHANNEL_ID_PEER);
         if (channel == NULL)
             ret = WS_INVALID_CHANID;
+    }
+
+    /* RFC 4254 sec 6.10: the status of the command, which runs on the
+     * server, so a client has none to send. */
+    if (ret == WS_SUCCESS && ssh->ctx->side == WOLFSSH_ENDPOINT_CLIENT) {
+        WLOG(WS_LOG_DEBUG, "Leaving SendChannelExit(), client sends none");
+        return WS_SUCCESS;
     }
 
     if (ret == WS_SUCCESS) {
