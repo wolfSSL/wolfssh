@@ -1005,6 +1005,9 @@ WOLFSSH_API int wolfSSH_extended_data_send(WOLFSSH* ssh, byte* buf, word32 bufSz
 /* Half-closes the first channel in the list. Returns WS_REKEYING during a
  * key exchange. */
 WOLFSSH_API int wolfSSH_stream_send_eof(WOLFSSH* ssh);
+/* Sends exit-status with status, eow@openssh.com, EOF and close on the
+ * first channel. A client sends no exit-status, since the command runs on
+ * the server (RFC 4254 section 6.10), and ignores status. */
 WOLFSSH_API int wolfSSH_stream_exit(WOLFSSH* ssh, int status);
 /* Reads the buffered stderr of the first channel in the channel list into out;
  * returns the number of bytes read (>= 0) or a negative WS_ error. outSz of 0
@@ -1117,6 +1120,9 @@ typedef int (*WS_CallbackTerminalSize)(WOLFSSH* ssh, word32 columns,
 WOLFSSH_API void wolfSSH_SetTerminalResizeCb(WOLFSSH* ssh,
     WS_CallbackTerminalSize cb);
 WOLFSSH_API void wolfSSH_SetTerminalResizeCtx(WOLFSSH* ssh, void* usrCtx);
+/* On a client, the status the server sent. On a server, the status
+ * wolfSSH_shutdown() sends; an exit-status from the client does not change
+ * it. */
 WOLFSSH_API int wolfSSH_GetExitStatus(WOLFSSH* ssh);
 WOLFSSH_API int wolfSSH_SetExitStatus(WOLFSSH* ssh, word32 exitStatus);
 
