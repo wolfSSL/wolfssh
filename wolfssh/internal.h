@@ -1620,6 +1620,8 @@ struct WOLFSSH {
     void* agentCbCtx;
     byte useAgent;
     byte agentEnabled;
+    byte* agentBindMsg; /* session-bind@openssh.com, built at first KEX */
+    word32 agentBindMsgSz;
 #endif /* WOLFSSH_AGENT */
 #ifdef WOLFSSH_FWD
     void* fwdCbCtx;

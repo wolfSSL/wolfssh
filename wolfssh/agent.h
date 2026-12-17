@@ -214,8 +214,16 @@ WOLFSSH_API int wolfSSH_AGENT_Relay(WOLFSSH* ssh,
  * same channelId must come back for the rest of either. While a reply is
  * owed it names what holds it: WS_WANT_WRITE the transport, WS_WINDOW_FULL
  * or WS_REKEYING the peer. Call again until WS_SUCCESS. Any other
- * non-success code leaves the channel unusable. */
+ * non-success code leaves the channel unusable. A client binds each new
+ * agent connection to the session first, as wolfSSH_AGENT_Relay() does.
+ * With no agent callback the application's own connection is bound, once.
+ * A connection the callback set up gets WOLFSSH_AGENT_LOCAL_CLEANUP when
+ * the bind fails or before a reconnect. */
 WOLFSSH_API int wolfSSH_AGENT_RelayChannel(WOLFSSH* ssh, word32 channelId);
+/* Client side. Builds session-bind@openssh.com from the first KEX. */
+WOLFSSH_LOCAL int wolfSSH_AGENT_SaveSessionBind(WOLFSSH* ssh,
+        const byte* hostKey, word32 hostKeySz,
+        const byte* sig, word32 sigSz);
 /* Client side. Asks the local agent to sign digest with the key keyBlob
  * names, flags being the AGENT_SIGN_* bits, and copies the signature blob
  * it answers with into sig. On entry *sigSz is the room in sig, on return
