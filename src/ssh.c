@@ -6081,6 +6081,13 @@ size_t wolfSSH_GetText(WOLFSSH *ssh, WS_Text id, char *str, size_t strSz)
                     break;
             #endif
 
+            #ifndef WOLFSSH_NO_SNTRUP761X25519_SHA512
+                case ID_SNTRUP761X25519_SHA512:
+                case ID_SNTRUP761X25519_SHA512_OPENSSH:
+                    text = "ECDH-CURVE25519-SNTRUP761";
+                    break;
+            #endif
+
             #ifndef WOLFSSH_NO_DH
                 case ID_DH_GROUP1_SHA1:
                     dhGroup = 1;

@@ -189,6 +189,9 @@ int main(void)
 #ifndef WOLFSSH_NO_MLKEM1024
     printf("MLKEM1024\n");
 #endif
+#ifndef WOLFSSH_NO_SNTRUP761X25519_SHA512
+    printf("SNTRUP761X25519\n");
+#endif
 
     /* wolfSSL build facts, same version ladder as wolfSSL's settings.h. */
 #ifdef HAVE_FIPS
@@ -203,6 +206,12 @@ int main(void)
 #endif
 #ifdef WOLFSSL_HAVE_MLKEM
     printf("WOLFSSL_MLKEM\n");
+#endif
+#ifdef HAVE_CURVE25519
+    printf("WOLFSSL_CURVE25519\n");
+#endif
+#ifdef WOLFSSL_SHA512
+    printf("WOLFSSL_SHA512\n");
 #endif
 
     /* Applications. */

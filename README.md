@@ -542,6 +542,26 @@ NOTE: when prompted, enter the password which is "upthehill".
 You can type a line of text and when you press enter, the line will be echoed
 back. Use CTRL-C to terminate the connection.
 
+Streamlined NTRU Prime
+----------------------
+
+wolfSSH also supports the `sntrup761x25519-sha512` key exchange (RFC 9941),
+Streamlined NTRU Prime sntrup761 hybridized with X25519, under that name and
+its OpenSSH alias `sntrup761x25519-sha512@openssh.com`. wolfSSL does not
+provide sntrup761, so wolfSSH carries its own copy of the public domain
+SUPERCOP code. It is off by default; turn it on with:
+
+    $ ./configure --enable-sntrup761
+
+or, when not building with configure, by defining `WOLFSSH_SNTRUP761`. wolfSSL
+needs Curve25519 and SHA2-512, and the key exchange is not available in FIPS
+builds; turning it on without them stops the build with an error. When
+enabled, it is offered after the ML-KEM hybrids and before
+`curve25519-sha256`. To try it against OpenSSH, run the echoserver and connect
+with:
+
+    $ ssh -o"KexAlgorithms=sntrup761x25519-sha512" jill@localhost -p 22222
+
 
 CERTIFICATE SUPPORT
 ===================

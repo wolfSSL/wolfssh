@@ -256,6 +256,11 @@ Flags:
     Set when ML-KEM, Curve25519, or SHA2-256 are disabled in wolfssl, or wolfssl
     is a FIPS build. Set to disable use of Curve25519 hybridized with
     post-quantum ML-KEM 768.
+  WOLFSSH_NO_SNTRUP761X25519_SHA512
+    Set unless WOLFSSH_SNTRUP761 is defined (--enable-sntrup761), which needs
+    Curve25519 and SHA2-512 in wolfssl, and not a FIPS build. Set to disable
+    use of Curve25519 hybridized with post-quantum Streamlined NTRU Prime
+    sntrup761 (RFC 9941).
   WOLFSSH_NO_AES_CBC_SOFT_DISABLE
     AES-CBC is normally soft-disabled. The default configuration will not
     advertise the availability of AES-CBC algorithms during KEX. AES-CBC
@@ -788,7 +793,8 @@ static void HandshakeInfoFree(HandshakeInfo* hs, void* heap)
         }
 #endif
 #if !defined(WOLFSSH_NO_CURVE25519_SHA256) || \
-    !defined(WOLFSSH_NO_CURVE25519_MLKEM768_SHA256)
+    !defined(WOLFSSH_NO_CURVE25519_MLKEM768_SHA256) || \
+    !defined(WOLFSSH_NO_SNTRUP761X25519_SHA512)
         if (hs->useCurve25519) {
             wc_curve25519_free(&hs->privKey.curve25519);
         }
@@ -1126,6 +1132,10 @@ static const char cannedKexAlgoNames[] =
 #endif
 #if !defined(WOLFSSH_NO_NISTP256_MLKEM768_SHA256)
     "mlkem768nistp256-sha256,"
+#endif
+#ifndef WOLFSSH_NO_SNTRUP761X25519_SHA512
+    "sntrup761x25519-sha512,"
+    "sntrup761x25519-sha512@openssh.com,"
 #endif
 #ifndef WOLFSSH_NO_CURVE25519_SHA256
     "curve25519-sha256,"
@@ -4179,6 +4189,11 @@ static const NameIdPair NameIdMap[] = {
     { ID_CURVE25519_MLKEM768_SHA256, TYPE_KEX,
         "mlkem768x25519-sha256" },
 #endif
+#ifndef WOLFSSH_NO_SNTRUP761X25519_SHA512
+    { ID_SNTRUP761X25519_SHA512, TYPE_KEX, "sntrup761x25519-sha512" },
+    { ID_SNTRUP761X25519_SHA512_OPENSSH, TYPE_KEX,
+        "sntrup761x25519-sha512@openssh.com" },
+#endif
 #ifndef WOLFSSH_NO_CURVE25519_SHA256
     /* See RFC 8731 */
     { ID_CURVE25519_SHA256, TYPE_KEX, "curve25519-sha256" },
@@ -6843,6 +6858,11 @@ enum wc_HashType HashForId(byte id)
         case ID_ECDH_SHA2_NISTP521:
             return WC_HASH_TYPE_SHA512;
 #endif
+#ifndef WOLFSSH_NO_SNTRUP761X25519_SHA512
+        case ID_SNTRUP761X25519_SHA512:
+        case ID_SNTRUP761X25519_SHA512_OPENSSH:
+            return WC_HASH_TYPE_SHA512;
+#endif
 #ifndef WOLFSSH_NO_ECDSA_SHA2_NISTP521
         case ID_ECDSA_SHA2_NISTP521:
     #ifdef WOLFSSH_CERTS
@@ -6906,6 +6926,11 @@ int wcPrimeForId(byte id)
 #endif
 #ifndef WOLFSSH_NO_CURVE25519_MLKEM768_SHA256
         case ID_CURVE25519_MLKEM768_SHA256:
+            return ECC_X25519;
+#endif
+#ifndef WOLFSSH_NO_SNTRUP761X25519_SHA512
+        case ID_SNTRUP761X25519_SHA512:
+        case ID_SNTRUP761X25519_SHA512_OPENSSH:
             return ECC_X25519;
 #endif
 #ifndef WOLFSSH_NO_CURVE25519_SHA256
@@ -8708,7 +8733,8 @@ static WS_MAYBE_UNUSED int IsLocalCryptoFault(int wcRet)
 
 
 #if !defined(WOLFSSH_NO_CURVE25519_SHA256) || \
-    !defined(WOLFSSH_NO_CURVE25519_MLKEM768_SHA256)
+    !defined(WOLFSSH_NO_CURVE25519_MLKEM768_SHA256) || \
+    !defined(WOLFSSH_NO_SNTRUP761X25519_SHA512)
 /* RFC 8731 sec. 3: refuse an all-zero X25519 secret. wolfSSL before 5.9.2
  * does not check by default. */
 static WS_MAYBE_UNUSED int CheckCurve25519SharedSecret(const byte* k,
@@ -9219,6 +9245,162 @@ static int KeyAgreeEcdhMlKem_client(WOLFSSH* ssh, byte hashId,
 #endif /* ML-KEM variants */
 
 
+#ifndef WOLFSSH_NO_SNTRUP761X25519_SHA512
+/* RFC 9941: Q_C = pk || X25519 pub, Q_S = ct || X25519 pub, and
+ * K = SHA-512(KEM secret || X25519 secret), encoded as a string. */
+#define SNTRUP761X25519_QC_SZ \
+    (WS_SNTRUP761_PUBLIC_KEY_SIZE + CURVE25519_KEYSIZE)
+#define SNTRUP761X25519_QS_SZ \
+    (WS_SNTRUP761_CIPHERTEXT_SIZE + CURVE25519_KEYSIZE)
+#define SNTRUP761X25519_K_SZ \
+    (WS_SNTRUP761_SHARED_SECRET_SIZE + CURVE25519_KEYSIZE)
+
+/* Replaces the secrets in ssh->k with their hash. */
+static int HashSntrup761X25519Secret(WOLFSSH* ssh, byte hashId)
+{
+    wc_HashAlg hash;
+    enum wc_HashType hashType = (enum wc_HashType)hashId;
+    byte digest[WC_MAX_DIGEST_SIZE];
+    int digestSz;
+    int ret;
+
+    digestSz = wc_HashGetDigestSize(hashType);
+    if (digestSz <= 0 || digestSz > (int)sizeof(digest))
+        return WS_INVALID_ALGO_ID;
+
+    ret = wc_HashInit(&hash, hashType);
+    if (ret == 0) {
+        ret = wc_HashUpdate(&hash, hashType, ssh->k, ssh->kSz);
+        if (ret == 0)
+            ret = wc_HashFinal(&hash, hashType, digest);
+        wc_HashFree(&hash, hashType);
+    }
+    WS_FORCEZERO(&hash, sizeof(hash));
+    if (ret == 0) {
+        WMEMCPY(ssh->k, digest, (word32)digestSz);
+        ssh->kSz = (word32)digestSz;
+    }
+    else {
+        ret = WS_CRYPTO_FAILED;
+    }
+    WS_FORCEZERO(digest, sizeof(digest));
+    return ret;
+}
+#endif /* !WOLFSSH_NO_SNTRUP761X25519_SHA512 */
+
+
+/* KeyAgreeSntrup761X25519_client
+ * hashId - wolfCrypt hash type ID used
+ * f - peer KEX value Q_S
+ * fSz - size of f
+ */
+static int KeyAgreeSntrup761X25519_client(WOLFSSH* ssh, byte hashId,
+        const byte* f, word32 fSz)
+#ifndef WOLFSSH_NO_SNTRUP761X25519_SHA512
+{
+    int ret = WS_SUCCESS;
+    int pubInited = 0;
+    word32 xSz = CURVE25519_KEYSIZE;
+    curve25519_key* pub = NULL;
+#ifndef WOLFSSH_SMALL_STACK
+    curve25519_key pub_s;
+#endif
+
+    WLOG(WS_LOG_DEBUG, "Entering KeyAgreeSntrup761X25519_client()");
+
+    /* RFC 9941 sec. 3: abort on a Q_S of any other length. */
+    if (fSz != SNTRUP761X25519_QS_SZ) {
+        WLOG(WS_LOG_DEBUG, "Bad sntrup761x25519 Q_S size %u", fSz);
+        ret = WS_CRYPTO_FAILED;
+    }
+    if (ret == WS_SUCCESS
+            && (ssh->handshake->xSz != WS_SNTRUP761_SECRET_KEY_SIZE
+                || ssh->kSz < SNTRUP761X25519_K_SZ)) {
+        ret = WS_BUFFER_E;
+    }
+
+    if (ret == WS_SUCCESS) {
+    #ifdef WOLFSSH_SMALL_STACK
+        pub = (curve25519_key*)WMALLOC(sizeof(curve25519_key),
+                ssh->ctx->heap, DYNTYPE_PUBKEY);
+        if (pub == NULL)
+            ret = WS_MEMORY_E;
+    #else
+        pub = &pub_s;
+    #endif
+    }
+    if (ret == WS_SUCCESS) {
+        ret = wc_curve25519_init_ex(pub, ssh->ctx->heap, INVALID_DEVID);
+        if (ret == 0)
+            pubInited = 1;
+    }
+    /* k = KEM secret || X25519 secret */
+    if (ret == 0) {
+        ret = wc_curve25519_check_public(f + WS_SNTRUP761_CIPHERTEXT_SIZE,
+                CURVE25519_KEYSIZE, EC25519_LITTLE_ENDIAN);
+    }
+    if (ret == 0) {
+        ret = wc_curve25519_import_public_ex(
+                f + WS_SNTRUP761_CIPHERTEXT_SIZE, CURVE25519_KEYSIZE,
+                pub, EC25519_LITTLE_ENDIAN);
+    }
+    if (ret == 0) {
+        PRIVATE_KEY_UNLOCK();
+        ret = wc_curve25519_shared_secret_ex(
+                &ssh->handshake->privKey.curve25519, pub,
+                ssh->k + WS_SNTRUP761_SHARED_SECRET_SIZE, &xSz,
+                EC25519_LITTLE_ENDIAN);
+        PRIVATE_KEY_LOCK();
+    }
+    if (ret == 0) {
+        ret = CheckCurve25519SharedSecret(
+                ssh->k + WS_SNTRUP761_SHARED_SECRET_SIZE, xSz);
+    }
+    if (ret == 0) {
+        ret = wsSntrup761_Decapsulate(ssh->k, f, ssh->handshake->x,
+                ssh->ctx->heap);
+    }
+    if (ret == 0) {
+        ssh->kSz = SNTRUP761X25519_K_SZ;
+        ret = HashSntrup761X25519Secret(ssh, hashId);
+    }
+
+    if (ret != WS_SUCCESS) {
+        /* Local faults (RNG, HSM, memory) are logged at ERROR;
+         * peer-driven rejects stay at DEBUG so a remote peer
+         * cannot flood the error log. */
+        WLOG(IsLocalCryptoFault(ret) ? WS_LOG_ERROR : WS_LOG_DEBUG,
+                "Gen sntrup761x25519 shared secret failed, %d", ret);
+        if (ret != WS_MEMORY_E && ret != WS_BUFFER_E)
+            ret = WS_CRYPTO_FAILED;
+        WS_FORCEZERO(ssh->k, ssh->kSz);
+        ssh->kSz = 0;
+    }
+
+    if (pubInited)
+        wc_curve25519_free(pub);
+#ifdef WOLFSSH_SMALL_STACK
+    if (pub != NULL)
+        WFREE(pub, ssh->ctx->heap, DYNTYPE_PUBKEY);
+#endif
+    wc_curve25519_free(&ssh->handshake->privKey.curve25519);
+    WS_FORCEZERO(ssh->handshake->x, ssh->handshake->xSz);
+
+    WLOG(WS_LOG_DEBUG, "Leaving KeyAgreeSntrup761X25519_client(), ret = %d",
+            ret);
+    return ret;
+}
+#else /* WOLFSSH_NO_SNTRUP761X25519_SHA512 */
+{
+    WOLFSSH_UNUSED(ssh);
+    WOLFSSH_UNUSED(hashId);
+    WOLFSSH_UNUSED(f);
+    WOLFSSH_UNUSED(fSz);
+    return WS_INVALID_ALGO_ID;
+}
+#endif /* WOLFSSH_NO_SNTRUP761X25519_SHA512 */
+
+
 /* KeyAgree_client
  * hashId - wolfCrypt hash type ID used
  * f - peer public key
@@ -9236,11 +9418,12 @@ static int KeyAgree_client(WOLFSSH* ssh, byte hashId, const byte* f, word32 fSz)
     if (ssh->handshake->useDh) {
         ret = KeyAgreeDh_client(ssh, hashId, f, fSz);
     }
-    /* Check useMlKem before the plain classical flags: a hybrid sets both
-     * useMlKem and its classical flag (useEcdh or useCurve25519) and must
-     * route to the hybrid agreement. */
+    /* A hybrid also sets its classical flag, so check hybrids first. */
     else if (ssh->handshake->useMlKem) {
         ret = KeyAgreeEcdhMlKem_client(ssh, hashId, f, fSz);
+    }
+    else if (ssh->handshake->useSntrup) {
+        ret = KeyAgreeSntrup761X25519_client(ssh, hashId, f, fSz);
     }
     else if (ssh->handshake->useEcdh) {
         ret = KeyAgreeEcdh_client(ssh, hashId, f, fSz);
@@ -9474,7 +9657,7 @@ static int DoKexDhReply(WOLFSSH* ssh, byte* buf, word32 len, word32* idx)
 
         /* Hash in the shared secret K. */
         if (ret == WS_SUCCESS) {
-            if (!ssh->handshake->useMlKem) {
+            if (!WS_KEX_HYBRID(ssh->handshake)) {
                 ret = CreateMpint(ssh->k, &ssh->kSz, &kPad);
             }
         }
@@ -9706,8 +9889,8 @@ static int DoKexDhReply(WOLFSSH* ssh, byte* buf, word32 len, word32* idx)
 #endif
 
     if (ret == WS_SUCCESS) {
-        /* If we aren't using an ML-KEM hybrid, use padding. */
-        ret = GenerateKeys(ssh, hashId, !ssh->handshake->useMlKem);
+        /* If we aren't using a hybrid KEM, use padding. */
+        ret = GenerateKeys(ssh, hashId, !WS_KEX_HYBRID(ssh->handshake));
     }
 
     if (ret == WS_SUCCESS) {
@@ -18841,6 +19024,145 @@ static int KeyAgreeCurve25519_server(WOLFSSH* ssh, byte hashId,
 #endif /* WOLFSSH_NO_CURVE25519_SHA256 */
 
 
+/* KeyAgreeSntrup761X25519_server
+ * hashId - wolfCrypt hash type ID used
+ * f - out: our KEX value Q_S to send to the peer
+ * fSz - in: size of f, out: bytes written to f
+ */
+static int KeyAgreeSntrup761X25519_server(WOLFSSH* ssh, byte hashId,
+        byte* f, word32* fSz)
+#ifndef WOLFSSH_NO_SNTRUP761X25519_SHA512
+{
+    int ret = WS_SUCCESS;
+    int pubInited = 0, privInited = 0;
+    word32 sz;
+    void* heap = ssh->ctx->heap;
+    const byte* peerX25519 = ssh->handshake->e + WS_SNTRUP761_PUBLIC_KEY_SIZE;
+    curve25519_key* pub = NULL;
+    curve25519_key* priv = NULL;
+#ifndef WOLFSSH_SMALL_STACK
+    curve25519_key keys[2];
+#endif
+
+    WLOG(WS_LOG_DEBUG, "Entering KeyAgreeSntrup761X25519_server()");
+
+    /* RFC 9941 sec. 3: abort on a Q_C of any other length. */
+    if (ssh->handshake->eSz != SNTRUP761X25519_QC_SZ) {
+        WLOG(WS_LOG_DEBUG, "Bad sntrup761x25519 Q_C size %u",
+                ssh->handshake->eSz);
+        ret = WS_CRYPTO_FAILED;
+    }
+    if (ret == WS_SUCCESS
+            && (*fSz < SNTRUP761X25519_QS_SZ
+                || ssh->kSz < SNTRUP761X25519_K_SZ)) {
+        ret = WS_BUFFER_E;
+    }
+
+    if (ret == WS_SUCCESS) {
+    #ifdef WOLFSSH_SMALL_STACK
+        pub = (curve25519_key*)WMALLOC(sizeof(curve25519_key),
+                heap, DYNTYPE_PUBKEY);
+        priv = (curve25519_key*)WMALLOC(sizeof(curve25519_key),
+                heap, DYNTYPE_PRIVKEY);
+        if (pub == NULL || priv == NULL)
+            ret = WS_MEMORY_E;
+    #else
+        pub = &keys[0];
+        priv = &keys[1];
+    #endif
+    }
+    if (ret == WS_SUCCESS) {
+        ret = wc_curve25519_init_ex(pub, heap, INVALID_DEVID);
+        if (ret == 0)
+            pubInited = 1;
+    }
+    if (ret == 0) {
+        ret = wc_curve25519_init_ex(priv, heap, INVALID_DEVID);
+        if (ret == 0)
+            privInited = 1;
+    }
+    if (ret == 0) {
+        ret = wc_curve25519_check_public(peerX25519, CURVE25519_KEYSIZE,
+                EC25519_LITTLE_ENDIAN);
+        if (ret == 0)
+            ret = wc_curve25519_import_public_ex(peerX25519,
+                    CURVE25519_KEYSIZE, pub, EC25519_LITTLE_ENDIAN);
+        if (ret != 0) {
+            WLOG(WS_LOG_DEBUG, "Bad sntrup761x25519 X25519 key, %d", ret);
+            ret = WS_CRYPTO_FAILED;
+        }
+    }
+    /* k = KEM secret || X25519 secret */
+    if (ret == 0) {
+        ret = wsSntrup761_Encapsulate(f, ssh->k, ssh->handshake->e,
+                ssh->rng, heap);
+    }
+    if (ret == 0) {
+        ret = wc_curve25519_make_key(ssh->rng, CURVE25519_KEYSIZE, priv);
+    }
+    if (ret == 0) {
+        sz = CURVE25519_KEYSIZE;
+        PRIVATE_KEY_UNLOCK();
+        ret = wc_curve25519_export_public_ex(priv,
+                f + WS_SNTRUP761_CIPHERTEXT_SIZE, &sz, EC25519_LITTLE_ENDIAN);
+        PRIVATE_KEY_LOCK();
+    }
+    if (ret == 0) {
+        sz = CURVE25519_KEYSIZE;
+        PRIVATE_KEY_UNLOCK();
+        ret = wc_curve25519_shared_secret_ex(priv, pub,
+                ssh->k + WS_SNTRUP761_SHARED_SECRET_SIZE, &sz,
+                EC25519_LITTLE_ENDIAN);
+        PRIVATE_KEY_LOCK();
+        if (ret == 0) {
+            ret = CheckCurve25519SharedSecret(
+                    ssh->k + WS_SNTRUP761_SHARED_SECRET_SIZE, sz);
+        }
+    }
+    if (ret == 0) {
+        ssh->kSz = SNTRUP761X25519_K_SZ;
+        ret = HashSntrup761X25519Secret(ssh, hashId);
+    }
+
+    if (ret == WS_SUCCESS) {
+        *fSz = SNTRUP761X25519_QS_SZ;
+    }
+    else {
+        WLOG(IsLocalCryptoFault(ret) ? WS_LOG_ERROR : WS_LOG_DEBUG,
+                "Gen sntrup761x25519 shared secret failed, %d", ret);
+        if (ret != WS_MEMORY_E && ret != WS_BUFFER_E)
+            ret = WS_CRYPTO_FAILED;
+        WS_FORCEZERO(ssh->k, ssh->kSz);
+        ssh->kSz = 0;
+        *fSz = 0;
+    }
+
+    if (privInited)
+        wc_curve25519_free(priv);
+    if (pubInited)
+        wc_curve25519_free(pub);
+#ifdef WOLFSSH_SMALL_STACK
+    if (pub != NULL)
+        WFREE(pub, heap, DYNTYPE_PUBKEY);
+    if (priv != NULL)
+        WFREE(priv, heap, DYNTYPE_PRIVKEY);
+#endif
+
+    WLOG(WS_LOG_DEBUG, "Leaving KeyAgreeSntrup761X25519_server(), ret = %d",
+            ret);
+    return ret;
+}
+#else /* WOLFSSH_NO_SNTRUP761X25519_SHA512 */
+{
+    WOLFSSH_UNUSED(ssh);
+    WOLFSSH_UNUSED(hashId);
+    WOLFSSH_UNUSED(f);
+    WOLFSSH_UNUSED(fSz);
+    return WS_INVALID_ALGO_ID;
+}
+#endif /* WOLFSSH_NO_SNTRUP761X25519_SHA512 */
+
+
 /* KeyAgreeEcdhMlKem_server
  * hashId - wolfCrypt hash type ID used
  * f - out: our KEX value f to send to the peer
@@ -20072,6 +20394,7 @@ int SendKexDhReply(WOLFSSH* ssh)
     byte useEcdh = 0;
     byte useCurve25519 = 0;
     byte useMlKem = 0;
+    byte useSntrup = 0;
 
     WLOG(WS_LOG_DEBUG, "Entering SendKexDhReply()");
 
@@ -20203,6 +20526,14 @@ int SendKexDhReply(WOLFSSH* ssh)
                 msgId = MSGID_KEXKEM_REPLY;
                 break;
 #endif
+#ifndef WOLFSSH_NO_SNTRUP761X25519_SHA512
+            case ID_SNTRUP761X25519_SHA512:
+            case ID_SNTRUP761X25519_SHA512_OPENSSH:
+                useCurve25519 = 1;
+                useSntrup = 1;
+                msgId = MSGID_KEXECDH_REPLY;
+                break;
+#endif
             default:
                 ret = WS_INVALID_ALGO_ID;
         }
@@ -20241,10 +20572,14 @@ int SendKexDhReply(WOLFSSH* ssh)
             if (useDh) {
                 ret = KeyAgreeDh_server(ssh, hashId, f_ptr, &fSz);
             }
-            /* Check useMlKem before the plain classical flags: a hybrid sets
-             * both useMlKem and its classical flag. */
+            /* A hybrid also sets its classical flag, so check hybrids
+             * first. */
             else if (useMlKem) {
                 ret = KeyAgreeEcdhMlKem_server(ssh, hashId, f_ptr, &fSz);
+            }
+            else if (useSntrup) {
+                ret = KeyAgreeSntrup761X25519_server(ssh, hashId, f_ptr,
+                        &fSz);
             }
             else if (useEcdh) {
                 ret = KeyAgreeEcdh_server(ssh, hashId, f_ptr, &fSz);
@@ -20273,7 +20608,7 @@ int SendKexDhReply(WOLFSSH* ssh)
         }
 
         /* Hash in the shared secret K. */
-        if (ret == 0 && !useMlKem) {
+        if (ret == 0 && !useMlKem && !useSntrup) {
             ret = CreateMpint(ssh->k, &ssh->kSz, &kPad);
         }
         if (ret == 0) {
@@ -20371,8 +20706,8 @@ int SendKexDhReply(WOLFSSH* ssh)
     }
 
     if (ret == WS_SUCCESS) {
-        /* If we aren't using an ML-KEM hybrid, use padding. */
-        ret = GenerateKeys(ssh, hashId, !useMlKem);
+        /* If we aren't using a hybrid KEM, use padding. */
+        ret = GenerateKeys(ssh, hashId, !useMlKem && !useSntrup);
     }
 
     /* Get the buffer, copy the packet data, once f is laid into the buffer,
@@ -20979,6 +21314,14 @@ int SendKexDhInit(WOLFSSH* ssh)
             msgId = MSGID_KEXKEM_INIT;
             break;
 #endif
+#ifndef WOLFSSH_NO_SNTRUP761X25519_SHA512
+        case ID_SNTRUP761X25519_SHA512:
+        case ID_SNTRUP761X25519_SHA512_OPENSSH:
+            ssh->handshake->useCurve25519 = 1;
+            ssh->handshake->useSntrup = 1;
+            msgId = MSGID_KEXECDH_INIT;
+            break;
+#endif
         default:
             WLOG(WS_LOG_DEBUG, "Invalid algo: %u", ssh->handshake->kexId);
             ret = WS_INVALID_ALGO_ID;
@@ -21005,10 +21348,10 @@ int SendKexDhInit(WOLFSSH* ssh)
 #endif
         }
 #if !defined(WOLFSSH_NO_CURVE25519_SHA256) || \
-    !defined(WOLFSSH_NO_CURVE25519_MLKEM768_SHA256)
+    !defined(WOLFSSH_NO_CURVE25519_MLKEM768_SHA256) || \
+    !defined(WOLFSSH_NO_SNTRUP761X25519_SHA512)
         else if (ssh->handshake->useCurve25519) {
-            /* Plain Curve25519 or the Curve25519+ML-KEM hybrid; both need a
-             * Curve25519 key. The ML-KEM component, if any, is added below. */
+            /* Curve25519 alone or in a hybrid; a KEM part is added below. */
             curve25519_key* privKey = &ssh->handshake->privKey.curve25519;
             if (ret == 0)
                 ret = wc_curve25519_init_ex(privKey, ssh->ctx->heap,
@@ -21108,6 +21451,26 @@ int SendKexDhInit(WOLFSSH* ssh)
             wc_MlKemKey_Free(&kem);
         }
 #endif /* ML-KEM hybrid algorithms */
+#ifndef WOLFSSH_NO_SNTRUP761X25519_SHA512
+        if (ret == WS_SUCCESS && ssh->handshake->useSntrup) {
+            /* Q_C = sntrup761 pk || the X25519 pub made above */
+            if (eSz != CURVE25519_KEYSIZE
+                    || sizeof(e) < SNTRUP761X25519_QC_SZ
+                    || sizeof(ssh->handshake->x)
+                        < WS_SNTRUP761_SECRET_KEY_SIZE) {
+                ret = WS_BUFFER_E;
+            }
+            if (ret == WS_SUCCESS) {
+                WMEMMOVE(e + WS_SNTRUP761_PUBLIC_KEY_SIZE, e, eSz);
+                ret = wsSntrup761_MakeKey(e, ssh->handshake->x, ssh->rng,
+                        ssh->ctx->heap);
+            }
+            if (ret == WS_SUCCESS) {
+                eSz += WS_SNTRUP761_PUBLIC_KEY_SIZE;
+                ssh->handshake->xSz = WS_SNTRUP761_SECRET_KEY_SIZE;
+            }
+        }
+#endif
         if (ret == 0) {
             ret = WS_SUCCESS;
         }
@@ -21118,6 +21481,9 @@ int SendKexDhInit(WOLFSSH* ssh)
     !defined(WOLFSSH_NO_NISTP384_MLKEM1024_SHA384) || \
     !defined(WOLFSSH_NO_CURVE25519_MLKEM768_SHA256)
         && !ssh->handshake->useMlKem
+#endif
+#ifndef WOLFSSH_NO_SNTRUP761X25519_SHA512
+        && !ssh->handshake->useSntrup
 #endif
 #ifndef WOLFSSH_NO_CURVE25519_SHA256
         && !ssh->handshake->useCurve25519
@@ -28088,6 +28454,25 @@ int wolfSSH_TestKeyAgreeEcdhMlKem_client(WOLFSSH* ssh, byte hashId,
         const byte* f, word32 fSz)
 {
     return KeyAgreeEcdhMlKem_client(ssh, hashId, f, fSz);
+}
+#endif
+
+#ifndef WOLFSSH_NO_SNTRUP761X25519_SHA512
+int wolfSSH_TestKeyAgreeSntrup761X25519_client(WOLFSSH* ssh, byte hashId,
+        const byte* f, word32 fSz)
+{
+    return KeyAgreeSntrup761X25519_client(ssh, hashId, f, fSz);
+}
+
+int wolfSSH_TestKeyAgreeSntrup761X25519_server(WOLFSSH* ssh, byte hashId,
+        byte* f, word32* fSz)
+{
+    return KeyAgreeSntrup761X25519_server(ssh, hashId, f, fSz);
+}
+
+int wolfSSH_TestHashSntrup761X25519Secret(WOLFSSH* ssh, byte hashId)
+{
+    return HashSntrup761X25519Secret(ssh, hashId);
 }
 #endif
 
