@@ -226,10 +226,11 @@ WOLFSSH_LOCAL int wolfSSH_AGENT_SaveSessionBind(WOLFSSH* ssh,
         const byte* sig, word32 sigSz);
 /* Client side. Asks the local agent to sign digest with the key keyBlob
  * names, flags being the AGENT_SIGN_* bits, and copies the signature blob
- * it answers with into sig. On entry *sigSz is the room in sig, on return
- * the blob's size, or 0 on failure. Returns WS_SUCCESS; WS_SSH_NULL_E,
- * WS_AGENT_NULL_E or WS_BAD_ARGUMENT for a missing session, agent, sig or
- * sigSz, or a NULL digest or keyBlob with a nonzero size;
+ * it answers with into sig, first binding the connection to the session
+ * when the agent callback sets it up. On entry *sigSz is the room in sig,
+ * on return the blob's size, or 0 on failure. Returns WS_SUCCESS;
+ * WS_SSH_NULL_E, WS_AGENT_NULL_E or WS_BAD_ARGUMENT for a missing session,
+ * agent, sig or sigSz, or a NULL digest or keyBlob with a nonzero size;
  * WS_AGENT_CXN_FAIL when the agent cannot be set up, hangs up, or the
  * exchange fails part way; WS_MEMORY_E; WS_BUFFER_E when the reply declares
  * a length over WOLFSSH_AGENT_MAX_MSG_SZ or the blob is larger than *sigSz;

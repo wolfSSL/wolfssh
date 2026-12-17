@@ -5662,6 +5662,201 @@ static void test_wolfSSH_agent_relay_rebinds_on_reconnect(void)
     cleanup_agent_test(ctx, ssh);
 }
 
+/* Queues a bind reply, then a sign response. Returns the bind reply's
+ * size. */
+static word32 queue_bind_then_sign_response(AgentTestCtx* io, byte bindId,
+        const byte* sigData, word32 sigDataSz)
+{
+    AgentTestCtx tmp;
+    word32 bindRspSz;
+
+    memset(&tmp, 0, sizeof(tmp));
+    build_sign_response(&tmp, sigData, sigDataSz);
+    bindRspSz = append_agent_message(io, bindId, 0, 0);
+    AssertTrue(io->responseSz + tmp.responseSz <= sizeof(io->response));
+    memcpy(io->response + io->responseSz, tmp.response, tmp.responseSz);
+    io->responseSz += tmp.responseSz;
+
+    return bindRspSz;
+}
+
+/* Userauth binds as not forwarded, a later relay as forwarded. */
+static void test_wolfSSH_agent_signrequest_binds_session(void)
+{
+    WOLFSSH_CTX* ctx;
+    WOLFSSH* ssh;
+    AgentTestCtx io;
+    byte digest[16] = {0};
+    byte keyBlob[8] = {0};
+    byte signatureData[8];
+    byte sig[16];
+    byte request[16] = {0};
+    byte rsp[AGENT_TEST_BUF_SZ];
+    word32 requestSz;
+    word32 rspSz = sizeof(rsp);
+    word32 sigSz = sizeof(sig);
+    word32 bindSz;
+
+    memset(signatureData, 0xa6, sizeof(signatureData));
+    memset(&io, 0, sizeof(io));
+    queue_bind_then_sign_response(&io, MSGID_AGENT_SUCCESS, signatureData,
+        sizeof(signatureData));
+    setup_agent_test(&ctx, &ssh, &io);
+    set_agent_session_bind(ssh);
+    bindSz = ssh->agentBindMsgSz;
+
+    AssertIntEQ(wolfSSH_AGENT_SignRequest(ssh, digest, sizeof(digest),
+        sig, &sigSz, keyBlob, sizeof(keyBlob), 0), WS_SUCCESS);
+    AssertIntEQ(sigSz, sizeof(signatureData));
+    AssertTrue(memcmp(sig, signatureData, sizeof(signatureData)) == 0);
+    AssertTrue(io.writtenSz > bindSz + LENGTH_SZ);
+    AssertTrue(memcmp(io.written, ssh->agentBindMsg, bindSz - 1) == 0);
+    AssertIntEQ(io.written[bindSz - 1], 0);
+    AssertIntEQ(io.written[bindSz + LENGTH_SZ], MSGID_AGENT_SIGN_REQUEST);
+
+    memset(io.response, 0, sizeof(io.response));
+    io.responseSz = 0;
+    io.readIdx = 0;
+    io.writtenSz = 0;
+    append_agent_message(&io, MSGID_AGENT_SUCCESS, 0, 0);
+    append_agent_message(&io, MSGID_AGENT_IDENTITIES_ANSWER, 0x5d, 8);
+    build_agent_message(request, &requestSz, MSGID_AGENT_REQUEST_IDENTITIES,
+        NULL, 0);
+    AssertIntEQ(wolfSSH_AGENT_Relay(ssh, request, &requestSz, rsp, &rspSz),
+        WS_SUCCESS);
+    AssertIntEQ(io.writtenSz, bindSz + requestSz);
+    AssertIntEQ(io.written[bindSz - 1], 1);
+
+    cleanup_agent_test(ctx, ssh);
+}
+
+/* A refused bind still signs. */
+static void test_wolfSSH_agent_signrequest_bind_refused(void)
+{
+    WOLFSSH_CTX* ctx;
+    WOLFSSH* ssh;
+    AgentTestCtx io;
+    byte digest[16] = {0};
+    byte keyBlob[8] = {0};
+    byte signatureData[8];
+    byte sig[16];
+    word32 sigSz;
+    word32 i;
+
+    memset(signatureData, 0xa7, sizeof(signatureData));
+    for (i = 0; i < sizeof(agentBindRefusals); i++) {
+        memset(&io, 0, sizeof(io));
+        queue_bind_then_sign_response(&io, agentBindRefusals[i],
+            signatureData, sizeof(signatureData));
+        setup_agent_test(&ctx, &ssh, &io);
+        set_agent_session_bind(ssh);
+
+        sigSz = sizeof(sig);
+        AssertIntEQ(wolfSSH_AGENT_SignRequest(ssh, digest, sizeof(digest),
+            sig, &sigSz, keyBlob, sizeof(keyBlob), 0), WS_SUCCESS);
+        AssertIntEQ(sigSz, sizeof(signatureData));
+        AssertTrue(memcmp(sig, signatureData, sizeof(signatureData)) == 0);
+
+        cleanup_agent_test(ctx, ssh);
+    }
+}
+
+/* Each sign sets up a new connection, so each binds. */
+static void test_wolfSSH_agent_signrequest_binds_each_setup(void)
+{
+    WOLFSSH_CTX* ctx;
+    WOLFSSH* ssh;
+    AgentTestCtx io;
+    byte digest[16] = {0};
+    byte keyBlob[8] = {0};
+    byte signatureData[8];
+    byte sig[16];
+    word32 sigSz;
+    word32 bindSz;
+    int i;
+
+    memset(signatureData, 0xa9, sizeof(signatureData));
+    memset(&io, 0, sizeof(io));
+    queue_bind_then_sign_response(&io, MSGID_AGENT_SUCCESS, signatureData,
+        sizeof(signatureData));
+    setup_agent_test(&ctx, &ssh, &io);
+    set_agent_session_bind(ssh);
+    bindSz = ssh->agentBindMsgSz;
+
+    for (i = 1; i <= 2; i++) {
+        io.writtenSz = 0;
+        sigSz = sizeof(sig);
+        AssertIntEQ(wolfSSH_AGENT_SignRequest(ssh, digest, sizeof(digest),
+            sig, &sigSz, keyBlob, sizeof(keyBlob), 0), WS_SUCCESS);
+        AssertIntEQ(io.setupCalls, i);
+        AssertTrue(io.writtenSz > bindSz);
+        AssertTrue(memcmp(io.written, ssh->agentBindMsg, bindSz - 1) == 0);
+        AssertIntEQ(io.written[bindSz - 1], 0);
+    }
+
+    cleanup_agent_test(ctx, ssh);
+}
+
+/* With no agent callback the connection is the application's and may be
+ * bound already, so the sign sends no bind. */
+static void test_wolfSSH_agent_signrequest_no_cb_no_bind(void)
+{
+    WOLFSSH_CTX* ctx;
+    WOLFSSH* ssh;
+    AgentTestCtx io;
+    byte digest[16] = {0};
+    byte keyBlob[8] = {0};
+    byte signatureData[8];
+    byte sig[16];
+    word32 sigSz = sizeof(sig);
+
+    memset(signatureData, 0xaa, sizeof(signatureData));
+    memset(&io, 0, sizeof(io));
+    build_sign_response(&io, signatureData, sizeof(signatureData));
+    setup_agent_test(&ctx, &ssh, &io);
+    AssertIntEQ(wolfSSH_CTX_set_agent_cb(ctx, NULL, test_agent_io_cb),
+        WS_SUCCESS);
+    set_agent_session_bind(ssh);
+
+    AssertIntEQ(wolfSSH_AGENT_SignRequest(ssh, digest, sizeof(digest),
+        sig, &sigSz, keyBlob, sizeof(keyBlob), 0), WS_SUCCESS);
+    AssertIntEQ(sigSz, sizeof(signatureData));
+    AssertTrue(memcmp(sig, signatureData, sizeof(signatureData)) == 0);
+    AssertIntEQ(io.setupCalls, 0);
+    AssertIntEQ(io.written[LENGTH_SZ], MSGID_AGENT_SIGN_REQUEST);
+
+    cleanup_agent_test(ctx, ssh);
+}
+
+/* A failed bind write fails the sign request. */
+static void test_wolfSSH_agent_signrequest_bind_write_fails(void)
+{
+    WOLFSSH_CTX* ctx;
+    WOLFSSH* ssh;
+    AgentTestCtx io;
+    byte digest[16] = {0};
+    byte keyBlob[8] = {0};
+    byte signatureData[8];
+    byte sig[16];
+    word32 sigSz = sizeof(sig);
+
+    memset(signatureData, 0xa8, sizeof(signatureData));
+    memset(&io, 0, sizeof(io));
+    io.failWriteCall = 1;
+    queue_bind_then_sign_response(&io, MSGID_AGENT_SUCCESS, signatureData,
+        sizeof(signatureData));
+    setup_agent_test(&ctx, &ssh, &io);
+    set_agent_session_bind(ssh);
+
+    AssertIntEQ(wolfSSH_AGENT_SignRequest(ssh, digest, sizeof(digest),
+        sig, &sigSz, keyBlob, sizeof(keyBlob), 0), WS_AGENT_CXN_FAIL);
+    AssertIntEQ(sigSz, 0);
+    AssertIntEQ(io.writeCalls, 1);
+    AssertIntEQ(io.readCalls, 0);
+
+    cleanup_agent_test(ctx, ssh);
+}
+
 #endif /* WOLFSSH_AGENT */
 
 
@@ -12544,6 +12739,11 @@ int wolfSSH_ApiTest(int argc, char** argv)
     test_wolfSSH_agent_relay_bind_refused();
     test_wolfSSH_agent_relay_bind_write_fails();
     test_wolfSSH_agent_relay_rebinds_on_reconnect();
+    test_wolfSSH_agent_signrequest_binds_session();
+    test_wolfSSH_agent_signrequest_bind_refused();
+    test_wolfSSH_agent_signrequest_binds_each_setup();
+    test_wolfSSH_agent_signrequest_no_cb_no_bind();
+    test_wolfSSH_agent_signrequest_bind_write_fails();
 #ifdef WOLFSSH_TEST_AGENT_WIPE_HOOK
     test_wolfSSH_agent_msg_wiped_on_free();
 #endif

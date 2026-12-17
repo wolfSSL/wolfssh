@@ -3703,7 +3703,6 @@ static void TestAgentSessionBindSavedAtFirstKex(void)
     AssertIntEQ(WMEMCMP(field, sig, fieldSz), 0);
     /* is_forwarding, last */
     AssertIntEQ(idx + BOOLEAN_SZ, savedSz);
-    AssertIntEQ(saved[idx], 1);
 
     AssertIntEQ(wolfSSH_TriggerKeyExchange(harness.client), WS_SUCCESS);
     PumpDuplexPair(&harness);
