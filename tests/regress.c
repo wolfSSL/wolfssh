@@ -3471,6 +3471,16 @@ static int IsPumpRetryable(int err)
             err == WS_EXTDATA || err == WS_REKEYING;
 }
 
+/* Asks for a key exchange and starts it the way the next wolfSSH_worker()
+ * would, for tests that look at the exchange right after it starts. */
+static WS_MAYBE_UNUSED void StartRekey(WOLFSSH* ssh)
+{
+    AssertIntEQ(wolfSSH_TriggerKeyExchange(ssh), WS_SUCCESS);
+    AssertIntEQ(ssh->rekeyTrigger, 1);
+    AssertIntEQ(SendTriggeredKexInit(ssh), WS_SUCCESS);
+    AssertIntEQ(ssh->rekeyTrigger, 0);
+}
+
 /* Run both ends until their queues are empty and neither is keying. Only
  * sound once the handshake is done, where the only traffic left is what
  * the test asked for. */
@@ -3496,7 +3506,9 @@ static void PumpDuplexPair(KexReplyHarness* harness)
         if (harness->clientIo.inbound.len == 0 &&
                 harness->serverIo.inbound.len == 0 &&
                 harness->client->isKeying == 0 &&
-                harness->server->isKeying == 0) {
+                harness->server->isKeying == 0 &&
+                harness->client->rekeyTrigger == 0 &&
+                harness->server->rekeyTrigger == 0) {
             return;
         }
     }
@@ -3581,7 +3593,11 @@ static void AssertRekeyResetsSequenceNumbers(byte strict)
     AssertTrue(serverSeq > REGRESS_PRE_NEWKEYS_PACKETS);
     AssertTrue(serverPeerSeq > REGRESS_PRE_NEWKEYS_PACKETS);
 
+    /* The trigger only records the request. The client's next
+     * wolfSSH_worker() sends the KEXINIT. */
     AssertIntEQ(wolfSSH_TriggerKeyExchange(harness.client), WS_SUCCESS);
+    AssertIntEQ(harness.client->isKeying, 0);
+    AssertIntEQ(harness.client->rekeyTrigger, 1);
     PumpDuplexPair(&harness);
 
     /* The rekey ran to the end: both sides are done keying and neither
@@ -3652,7 +3668,9 @@ static void PumpDuplexPairNoAssert(KexReplyHarness* harness,
         if (harness->clientIo.inbound.len == 0 &&
                 harness->serverIo.inbound.len == 0 &&
                 harness->client->isKeying == 0 &&
-                harness->server->isKeying == 0) {
+                harness->server->isKeying == 0 &&
+                harness->client->rekeyTrigger == 0 &&
+                harness->server->rekeyTrigger == 0) {
             return;
         }
     }
@@ -3679,7 +3697,7 @@ static void AssertSecondTriggerSendsNoKexInit(byte serverTriggers)
 
     ssh = serverTriggers ? harness.server : harness.client;
 
-    AssertIntEQ(wolfSSH_TriggerKeyExchange(ssh), WS_SUCCESS);
+    StartRekey(ssh);
     AssertTrue((ssh->isKeying & WOLFSSH_SELF_IS_KEYING) != 0);
     AssertNotNull(ssh->handshake);
     AssertNotNull(ssh->handshake->kexInit);
@@ -3689,6 +3707,7 @@ static void AssertSecondTriggerSendsNoKexInit(byte serverTriggers)
             COOKIE_SZ);
 
     AssertIntEQ(wolfSSH_TriggerKeyExchange(ssh), WS_SUCCESS);
+    AssertIntEQ(ssh->rekeyTrigger, 0);
     extraMsgs = ssh->txMsgCount - msgCount;
     AssertNotNull(ssh->handshake);
     AssertNotNull(ssh->handshake->kexInit);
@@ -3717,10 +3736,10 @@ static void TestSecondTriggerSendsNoKexInit(void)
 }
 
 /* HighwaterCheck() latches the byte mark and the message mark separately,
- * and both call the default callback, which rekeys. Arm them so the byte
- * mark fires on the next send and the message mark fires on the KEXINIT
- * that rekey sends: the second firing lands while this side is already
- * keying and must not send another KEXINIT. */
+ * and both call the default callback, which asks for a rekey. Arm them so
+ * the byte mark fires on the next send and the message mark fires on the
+ * KEXINIT that rekey sends: the second firing lands while this side is
+ * already keying and must not ask for another KEXINIT. */
 static void TestSecondHighwaterSendsNoKexInit(void)
 {
     KexReplyHarness harness;
@@ -3751,10 +3770,18 @@ static void TestSecondHighwaterSendsNoKexInit(void)
     ssh->highwaterMark = ssh->txCount + 1;
     ssh->msgHighwaterMark = msgCount + 2;
 
+    /* The send only records the request: no KEXINIT from inside it. */
     AssertIntEQ(wolfSSH_SendIgnore(ssh, NULL, 0), WS_SUCCESS);
-    AssertTrue((ssh->isKeying & WOLFSSH_SELF_IS_KEYING) != 0);
+    AssertIntEQ(ssh->isKeying, 0);
+    AssertIntEQ(ssh->rekeyTrigger, 1);
     AssertIntEQ(ssh->highwaterFlag, 1);
+    AssertIntEQ(ssh->msgHighwaterFlag, 0);
+
+    /* What the next wolfSSH_worker() does first. */
+    AssertIntEQ(SendTriggeredKexInit(ssh), WS_SUCCESS);
+    AssertTrue((ssh->isKeying & WOLFSSH_SELF_IS_KEYING) != 0);
     AssertIntEQ(ssh->msgHighwaterFlag, 1);
+    AssertIntEQ(ssh->rekeyTrigger, 0);
     sentMsgs = ssh->txMsgCount - msgCount;
 
     PumpDuplexPairNoAssert(&harness, &clientErr, &serverErr);
@@ -3789,8 +3816,51 @@ static void TestNullHighwaterCbRekeys(void)
     AssertIntEQ(ssh->isKeying, 0);
     ssh->highwaterMark = ssh->txCount + 1;
 
+    /* The mark only asks for the rekey; the server's next wolfSSH_worker()
+     * in the pump sends the KEXINIT. */
     AssertIntEQ(wolfSSH_SendIgnore(ssh, NULL, 0), WS_SUCCESS);
     AssertIntEQ(ssh->highwaterFlag, 1);
+    AssertIntEQ(ssh->isKeying, 0);
+    AssertIntEQ(ssh->rekeyTrigger, 1);
+
+    PumpDuplexPairNoAssert(&harness, &clientErr, &serverErr);
+    AssertIntEQ(clientErr, WS_SUCCESS);
+    AssertIntEQ(serverErr, WS_SUCCESS);
+    AssertIntEQ(harness.client->isKeying, 0);
+    AssertIntEQ(harness.server->isKeying, 0);
+    AssertIntEQ(ssh->rekeyTrigger, 0);
+    AssertIntEQ(ssh->highwaterFlag, 0);
+
+    FreeKexReplyHarness(&harness);
+}
+
+/* A received packet that passes the mark asks for a rekey from inside
+ * DoReceive(). The same wolfSSH_worker() pass sends the KEXINIT, so an event
+ * loop that runs the worker only when the socket is readable does not hold
+ * it until more data arrives. */
+static void TestReceiveHighwaterRekeysSamePass(void)
+{
+    KexReplyHarness harness;
+    KexReplyRunResult result;
+    WOLFSSH* ssh;
+    int clientErr, serverErr;
+
+    InitKexReplyHarness(&harness, REGRESS_DEFAULT_KEY_ALGO,
+            REGRESS_DEFAULT_KEY_PATH, 0, NULL);
+    RunKexReplyHandshake(&harness, &result);
+    AssertTrue(result.clientSuccess);
+    AssertTrue(result.serverSuccess);
+
+    ssh = harness.client;
+    AssertIntEQ(ssh->isKeying, 0);
+    ssh->highwaterMark = ssh->rxCount + 1;
+
+    AssertIntEQ(wolfSSH_SendIgnore(harness.server, NULL, 0), WS_SUCCESS);
+    AssertTrue(harness.clientIo.inbound.len > 0);
+
+    (void)wolfSSH_worker(ssh, NULL);
+    AssertIntEQ(ssh->highwaterFlag, 1);
+    AssertIntEQ(ssh->rekeyTrigger, 0);
     AssertTrue((ssh->isKeying & WOLFSSH_SELF_IS_KEYING) != 0);
 
     PumpDuplexPairNoAssert(&harness, &clientErr, &serverErr);
@@ -3798,7 +3868,52 @@ static void TestNullHighwaterCbRekeys(void)
     AssertIntEQ(serverErr, WS_SUCCESS);
     AssertIntEQ(harness.client->isKeying, 0);
     AssertIntEQ(harness.server->isKeying, 0);
-    AssertIntEQ(ssh->highwaterFlag, 0);
+
+    FreeKexReplyHarness(&harness);
+}
+
+/* The peer's KEXINIT arrives while this side's request is still pending.
+ * The KEXINIT this side sends in answer also answers the request, so no
+ * second key exchange follows. */
+static void TestPeerKexInitAnswersTrigger(void)
+{
+    KexReplyHarness harness;
+    KexReplyRunResult result;
+    WOLFSSH* ssh;
+    word32 msgCount;
+    int clientErr, serverErr;
+
+    InitKexReplyHarness(&harness, REGRESS_DEFAULT_KEY_ALGO,
+            REGRESS_DEFAULT_KEY_PATH, 0, NULL);
+    RunKexReplyHandshake(&harness, &result);
+    AssertTrue(result.clientSuccess);
+    AssertTrue(result.serverSuccess);
+
+    ssh = harness.client;
+    AssertIntEQ(wolfSSH_TriggerKeyExchange(ssh), WS_SUCCESS);
+    AssertIntEQ(ssh->rekeyTrigger, 1);
+
+    StartRekey(harness.server);
+    AssertTrue(harness.clientIo.inbound.len > 0);
+
+    /* Only the receive: the client answers the server's KEXINIT. */
+    (void)DoReceive(ssh);
+    AssertIntEQ(ssh->rekeyTrigger, 0);
+    AssertTrue((ssh->isKeying & WOLFSSH_SELF_IS_KEYING) != 0);
+
+    PumpDuplexPairNoAssert(&harness, &clientErr, &serverErr);
+    AssertIntEQ(clientErr, WS_SUCCESS);
+    AssertIntEQ(serverErr, WS_SUCCESS);
+    AssertIntEQ(harness.client->isKeying, 0);
+    AssertIntEQ(harness.server->isKeying, 0);
+
+    /* No second exchange: further passes send nothing. */
+    msgCount = ssh->txMsgCount;
+    (void)wolfSSH_worker(harness.client, NULL);
+    (void)wolfSSH_worker(harness.server, NULL);
+    AssertIntEQ(ssh->txMsgCount, msgCount);
+    AssertIntEQ(harness.client->isKeying, 0);
+    AssertIntEQ(harness.server->isKeying, 0);
 
     FreeKexReplyHarness(&harness);
 }
@@ -3827,7 +3942,7 @@ static void AssertTriggerAfterNewKeysSendsNoKexInit(byte probeServer)
 
     ssh = probeServer ? harness.server : harness.client;
 
-    AssertIntEQ(wolfSSH_TriggerKeyExchange(harness.client), WS_SUCCESS);
+    StartRekey(harness.client);
 
     for (step = 0; step < REGRESS_MAX_HANDSHAKE_STEPS && !inWindow; step++) {
         WOLFSSH* next = (step & 1) ? harness.client : harness.server;
@@ -3847,6 +3962,7 @@ static void AssertTriggerAfterNewKeysSendsNoKexInit(byte probeServer)
     msgCount = ssh->txMsgCount;
 
     AssertIntEQ(wolfSSH_TriggerKeyExchange(ssh), WS_SUCCESS);
+    AssertIntEQ(ssh->rekeyTrigger, 0);
     AssertIntEQ(ssh->txMsgCount, msgCount);
     AssertTrue(ssh->handshake == handshake);
     AssertTrue(handshake->kexInit == kexInit);
@@ -3892,7 +4008,7 @@ static void AssertRekeyHoldsNonTransport(byte serverTriggers)
     ssh = serverTriggers ? harness.server : harness.client;
     peer = serverTriggers ? harness.client : harness.server;
 
-    AssertIntEQ(wolfSSH_TriggerKeyExchange(ssh), WS_SUCCESS);
+    StartRekey(ssh);
     AssertTrue((ssh->isKeying & WOLFSSH_SELF_IS_KEYING) != 0);
 
     msgCount = ssh->txMsgCount;
@@ -3929,7 +4045,9 @@ static void AssertRekeyHoldsNonTransport(byte serverTriggers)
         if (harness.clientIo.inbound.len == 0 &&
                 harness.serverIo.inbound.len == 0 &&
                 harness.client->isKeying == 0 &&
-                harness.server->isKeying == 0) {
+                harness.server->isKeying == 0 &&
+                harness.client->rekeyTrigger == 0 &&
+                harness.server->rekeyTrigger == 0) {
             break;
         }
     }
@@ -3974,7 +4092,7 @@ static void TestRekeyHoldCapped(void)
     AssertTrue(result.serverSuccess);
 
     ssh = harness.server;
-    AssertIntEQ(wolfSSH_TriggerKeyExchange(ssh), WS_SUCCESS);
+    StartRekey(ssh);
     msgCount = ssh->txMsgCount;
 
     holdBuf = ssh->keyingHold.buffer;
@@ -4026,7 +4144,7 @@ static void TestRekeyReleaseFailDisconnects(void)
     AssertTrue(result.serverSuccess);
 
     ssh = harness.server;
-    AssertIntEQ(wolfSSH_TriggerKeyExchange(ssh), WS_SUCCESS);
+    StartRekey(ssh);
     AssertIntEQ(wolfSSH_global_request(ssh, req, (word32)sizeof(req) - 1, 0),
             WS_SUCCESS);
     firstSz = ssh->keyingHold.length;
@@ -4073,7 +4191,7 @@ static void AssertShutdownDeliversHeldTeardown(byte peerEof)
     channel = harness.client->channelList;
     AssertNotNull(channel);
 
-    AssertIntEQ(wolfSSH_TriggerKeyExchange(harness.server), WS_SUCCESS);
+    StartRekey(harness.server);
     if (peerEof) {
         AssertIntEQ(SendChannelEof(harness.client, channel->peerChannel),
                 WS_SUCCESS);
@@ -4155,7 +4273,9 @@ static int RunCountedRekey(KexReplyHarness* harness)
         if (harness->clientIo.inbound.len == 0 &&
                 harness->serverIo.inbound.len == 0 &&
                 harness->client->isKeying == 0 &&
-                harness->server->isKeying == 0) {
+                harness->server->isKeying == 0 &&
+                harness->client->rekeyTrigger == 0 &&
+                harness->server->rekeyTrigger == 0) {
             break;
         }
     }
@@ -4192,10 +4312,10 @@ static void TestRekeyReleaseReservesOnce(void)
     ssh = harness.server;
     /* The key exchange's own big allocations depend on wolfCrypt's math, so
      * a rekey with nothing held sets the baseline. */
-    AssertIntEQ(wolfSSH_TriggerKeyExchange(ssh), WS_SUCCESS);
+    StartRekey(ssh);
     kexAllocs = RunCountedRekey(&harness);
 
-    AssertIntEQ(wolfSSH_TriggerKeyExchange(ssh), WS_SUCCESS);
+    StartRekey(ssh);
     /* Framed, this stays inside the duplex queue. */
     while (ssh->keyingHold.length < DEFAULT_KEYING_HOLD_SZ / 4) {
         AssertIntEQ(wolfSSH_global_request(ssh, req,
@@ -4232,7 +4352,7 @@ static void TestRekeyHoldsChannelOpen(void)
     AssertTrue(result.clientSuccess);
     AssertTrue(result.serverSuccess);
 
-    AssertIntEQ(wolfSSH_TriggerKeyExchange(harness.client), WS_SUCCESS);
+    StartRekey(harness.client);
     msgCount = harness.client->txMsgCount;
 
     channel = wolfSSH_ChannelFwdNewLocal(harness.client, "127.0.0.1", 8080,
@@ -4277,7 +4397,7 @@ static void TestPeerRekeyChannelOpenDisconnects(void)
             WS_SUCCESS);
     AssertIntEQ(harness.server->channelListSz, 0);
 
-    AssertIntEQ(wolfSSH_TriggerKeyExchange(harness.client), WS_SUCCESS);
+    StartRekey(harness.client);
 
     /* A client that breaks the rule: the open is not held. */
     channel = ChannelNew(harness.client, ID_CHANTYPE_SESSION, 1024, 1024);
@@ -27778,6 +27898,8 @@ int main(int argc, char** argv)
     TestSecondTriggerSendsNoKexInit();
     TestSecondHighwaterSendsNoKexInit();
     TestNullHighwaterCbRekeys();
+    TestReceiveHighwaterRekeysSamePass();
+    TestPeerKexInitAnswersTrigger();
     TestTriggerAfterNewKeysSendsNoKexInit();
     TestRekeyHoldsNonTransport();
     TestRekeyHoldCapped();

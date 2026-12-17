@@ -1369,6 +1369,14 @@ struct WOLFSSH {
     byte serverState;
     byte processReplyState;
     byte isKeying;
+    byte rekeyTrigger;     /* wolfSSH_TriggerKeyExchange() asked for a key
+                            * exchange; the next wolfSSH_worker(),
+                            * wolfSSH_stream_read() or channel data send
+                            * starts it */
+    byte rekeyHold;        /* wolfSSH_shutdown() is tearing a channel down:
+                            * a request waits until the call ends */
+    byte rekeyRearm;       /* wolfSSH_shutdown() dropped a request: the next
+                            * channel opened re-arms the highwater marks */
     byte appChannels;      /* app drives channels, see ssh.h */
     byte authId;           /* if using public key or password */
     byte supportedAuth[4]; /* supported auth IDs public key , password */
@@ -1958,6 +1966,7 @@ WOLFSSH_LOCAL int SendPacketDelivered(WOLFSSH* ssh, word32 flushes, int ret);
 WOLFSSH_LOCAL int SendProtoId(WOLFSSH* ssh);
 WOLFSSH_LOCAL int ValidateProtoId(const char* protoIdStr, word32 len);
 WOLFSSH_LOCAL int SendKexInit(WOLFSSH* ssh);
+WOLFSSH_LOCAL int SendTriggeredKexInit(WOLFSSH* ssh);
 WOLFSSH_LOCAL int SendKexDhInit(WOLFSSH* ssh);
 WOLFSSH_LOCAL int SendKexDhReply(WOLFSSH* ssh);
 WOLFSSH_LOCAL int SendKexDhGexRequest(WOLFSSH* ssh);

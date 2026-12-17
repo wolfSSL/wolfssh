@@ -10507,8 +10507,10 @@ done:
 
 
 #ifndef NO_WOLFSSH_CLIENT
-/* A high water mark firing on wolfSSH_shutdown()'s read sends a KEXINIT.
- * If the socket will not take it, the teardown must not return success. */
+/* wolfSSH_shutdown()'s read takes a channel request that wants a reply,
+ * and the worker queues the CHANNEL_FAILURE. If the socket will not take
+ * it, the teardown must not return success. (A highwater mark there only
+ * asks for a key exchange, which wolfSSH_shutdown() holds.) */
 static int test_ShutdownReportsWorkerOwedFlush(void)
 {
     WOLFSSH_CTX*     ctx = NULL;
@@ -10544,14 +10546,22 @@ static int test_ShutdownReportsWorkerOwedFlush(void)
     ch->eofTxd = 1;
     ch->closeTxd = 1;
 
-    /* The mark fires on the first packet received. */
-    if (wolfSSH_SetHighwater(ssh, 1) != WS_SUCCESS) {
-        result = -1864;
-        goto done;
-    }
+    /* A CHANNEL_REQUEST the client does not know, with want-reply set:
+     * packet_length = padLen(1) + payload(21) + padding(6) = 28. */
+    {
+        word32 i = 0;
 
+        PutU32BE(pkt + i, 28); i += 4;
+        pkt[i++] = 6;
+        pkt[i++] = MSGID_CHANNEL_REQUEST;
+        PutU32BE(pkt + i, ch->channel); i += 4;
+        PutU32BE(pkt + i, 11); i += 4;
+        WMEMCPY(pkt + i, "unknown@foo", 11); i += 11;
+        pkt[i++] = 1;                         /* want reply */
+        WMEMSET(pkt + i, 0, 6); i += 6;
+        s_recvPktSz = i;                      /* 32 */
+    }
     s_recvPkt = pkt;
-    s_recvPktSz = BuildChannelDataPacket(pkt, ch->channel, 0xAA);
     s_recvPktOff = 0;
 
     ret = wolfSSH_shutdown(ssh);
@@ -10629,7 +10639,8 @@ done:
 
 #ifndef NO_WOLFSSH_CLIENT
 /* The mark fires from inside wolfSSH_SendPacket() on a flush that went out.
- * The status the pass was already carrying has to survive that. */
+ * The default callback only asks for a key exchange: nothing is sent from
+ * inside the send, and the status the pass was already carrying survives. */
 static int test_HighwaterRekeyKeepsError(void)
 {
     WOLFSSH_CTX* ctx = NULL;
@@ -10663,7 +10674,7 @@ static int test_HighwaterRekeyKeepsError(void)
     ret = wolfSSH_SendPacket(ssh);
     if (ret != WS_SUCCESS) { result = -1893; goto done; }
     if (!ssh->highwaterFlag) { result = -1894; goto done; }
-    if (!ssh->isKeying) { result = -1895; goto done; }
+    if (ssh->isKeying || !ssh->rekeyTrigger) { result = -1895; goto done; }
     if (wolfSSH_get_error(ssh) != WS_CHANNEL_CLOSED) {
         result = -1896;
         goto done;
@@ -10679,9 +10690,434 @@ done:
 }
 
 
-/* A rekey that starts cleanly leaves ssh->error alone. It runs from
- * HighwaterCheck() inside wolfSSH_SendPacket(), so writing WS_SUCCESS there
- * would erase what the pass the mark fired on had already reported. */
+/* Takes the first s_sendAccepts writes whole, then refuses with a
+ * would-block. */
+static int s_sendAccepts = 0;
+static int AcceptThenRefuseIoSend(WOLFSSH* ssh, void* buf, word32 sz,
+        void* ctx)
+{
+    (void)ssh; (void)buf; (void)ctx;
+
+    if (s_sendAccepts > 0) {
+        s_sendAccepts--;
+        return (int)sz;
+    }
+    return WS_CBIO_ERR_WANT_WRITE;
+}
+
+/* A client session past userauth with an open session channel, for the
+ * triggered key exchange tests. Returns NULL on failure. */
+static WOLFSSH* TriggerTestSession(WOLFSSH_CTX* ctx)
+{
+    WOLFSSH* ssh;
+    WOLFSSH_CHANNEL* ch;
+
+    ssh = wolfSSH_new(ctx);
+    if (ssh == NULL)
+        return NULL;
+    ssh->connectState = CONNECT_SERVER_USERAUTH_ACCEPT_DONE;
+
+    ch = ChannelNew(ssh, ID_CHANTYPE_SESSION, 1024, 1024);
+    if (ch == NULL || ChannelAppend(ssh, ch) != WS_SUCCESS) {
+        if (ch != NULL)
+            ChannelDelete(ch, ssh->ctx->heap);
+        wolfSSH_free(ssh);
+        return NULL;
+    }
+    ch->openConfirmed = 1;
+    ch->peerWindowSz = 1024;
+    ch->peerMaxPacketSz = 1024;
+    return ssh;
+}
+
+/* A key exchange asked for with wolfSSH_TriggerKeyExchange() starts at the
+ * next public call, which reports it the way that call reports a running
+ * exchange, or reports the failure to send the KEXINIT. wolfSSH_shutdown()
+ * drops a request that has not started. */
+static int test_TriggeredKexInitCallSites(void)
+{
+    WOLFSSH_CTX* ctx = NULL;
+    WOLFSSH*     ssh = NULL;
+    int          result = 0;
+    int          ret;
+    word32       window;
+    byte         buf[16];
+    byte         pkt[32];
+
+    WMEMSET(buf, 'k', sizeof(buf));
+    s_recvPkt = NULL;
+    s_recvPktSz = 0;
+    s_recvPktOff = 0;
+
+    ctx = wolfSSH_CTX_new(WOLFSSH_ENDPOINT_CLIENT, NULL);
+    if (ctx == NULL)
+        return -1950;
+    wolfSSH_SetIOSend(ctx, DiscardIoSend);
+    wolfSSH_SetIORecv(ctx, PacketIoRecv);
+
+    /* wolfSSH_stream_read() starts it and reports WS_REKEYING. */
+    ssh = TriggerTestSession(ctx);
+    if (ssh == NULL) { result = -1951; goto done; }
+    if (wolfSSH_TriggerKeyExchange(ssh) != WS_SUCCESS) {
+        result = -1952; goto done;
+    }
+    if (wolfSSH_RekeyPending(ssh)) { result = -1953; goto done; }
+    ret = wolfSSH_stream_read(ssh, buf, sizeof(buf));
+    if (ret != WS_FATAL_ERROR) { result = -1954; goto done; }
+    if (wolfSSH_get_error(ssh) != WS_REKEYING) { result = -1955; goto done; }
+    if (!(ssh->isKeying & WOLFSSH_SELF_IS_KEYING) || ssh->rekeyTrigger) {
+        result = -1956; goto done;
+    }
+    wolfSSH_free(ssh);
+    ssh = NULL;
+
+    /* A data send starts it and holds the data. */
+    ssh = TriggerTestSession(ctx);
+    if (ssh == NULL) { result = -1957; goto done; }
+    window = ssh->channelList->peerWindowSz;
+    if (wolfSSH_TriggerKeyExchange(ssh) != WS_SUCCESS) {
+        result = -1958; goto done;
+    }
+    ret = wolfSSH_ChannelIdSend(ssh, ssh->channelList->channel, buf,
+            sizeof(buf));
+    if (ret != WS_REKEYING) { result = -1959; goto done; }
+    if (!wolfSSH_RekeyPending(ssh) || ssh->rekeyTrigger) {
+        result = -1960; goto done;
+    }
+    if (ssh->channelList->peerWindowSz != window) {
+        result = -1961; goto done;
+    }
+    wolfSSH_free(ssh);
+    ssh = NULL;
+
+    /* The worker starts it and the flush owes the write. */
+    wolfSSH_SetIOSend(ctx, WantWriteIoSend);
+    ssh = TriggerTestSession(ctx);
+    if (ssh == NULL) { result = -1962; goto done; }
+    if (wolfSSH_TriggerKeyExchange(ssh) != WS_SUCCESS) {
+        result = -1963; goto done;
+    }
+    ret = wolfSSH_worker(ssh, NULL);
+    if (ret != WS_WANT_WRITE && !(ret == WS_FATAL_ERROR
+            && wolfSSH_get_error(ssh) == WS_WANT_WRITE)) {
+        result = -1964; goto done;
+    }
+    if (!wolfSSH_RekeyPending(ssh) || !wolfSSH_OutputPending(ssh)
+            || ssh->rekeyTrigger) {
+        result = -1965; goto done;
+    }
+    wolfSSH_free(ssh);
+    ssh = NULL;
+
+    /* A KEXINIT the socket rejects: the send reports the error, nothing is
+     * keying, and the data is not taken. */
+    s_sendRefusals = 0;
+    wolfSSH_SetIOSend(ctx, RefuseThenResetIoSend);
+    ssh = TriggerTestSession(ctx);
+    if (ssh == NULL) { result = -1966; goto done; }
+    window = ssh->channelList->peerWindowSz;
+    if (wolfSSH_TriggerKeyExchange(ssh) != WS_SUCCESS) {
+        result = -1967; goto done;
+    }
+    ret = wolfSSH_stream_send(ssh, buf, sizeof(buf));
+    if (ret >= 0) { result = -1968; goto done; }
+    if (wolfSSH_get_error(ssh) != WS_SOCKET_ERROR_E) {
+        result = -1969; goto done;
+    }
+    if (wolfSSH_RekeyPending(ssh) || ssh->rekeyTrigger) {
+        result = -1970; goto done;
+    }
+    if (ssh->channelList->peerWindowSz != window) {
+        result = -1971; goto done;
+    }
+    wolfSSH_free(ssh);
+    ssh = NULL;
+
+    /* An extended data send starts it and holds the data too. */
+    wolfSSH_SetIOSend(ctx, DiscardIoSend);
+    ssh = TriggerTestSession(ctx);
+    if (ssh == NULL) { result = -1975; goto done; }
+    window = ssh->channelList->peerWindowSz;
+    if (wolfSSH_TriggerKeyExchange(ssh) != WS_SUCCESS) {
+        result = -1976; goto done;
+    }
+    ret = wolfSSH_ChannelIdSendExt(ssh, ssh->channelList->channel, buf,
+            sizeof(buf));
+    if (ret != WS_REKEYING) { result = -1977; goto done; }
+    if (!wolfSSH_RekeyPending(ssh) || ssh->rekeyTrigger
+            || ssh->channelList->peerWindowSz != window) {
+        result = -1978; goto done;
+    }
+    wolfSSH_free(ssh);
+    ssh = NULL;
+
+    /* wolfSSH_stream_read() starts a rekey that its own receive asked for:
+     * the data packet passes the mark. */
+    ssh = TriggerTestSession(ctx);
+    if (ssh == NULL) { result = -1979; goto done; }
+    if (wolfSSH_SetHighwater(ssh, 1) != WS_SUCCESS) {
+        result = -1980; goto done;
+    }
+    s_recvPkt = pkt;
+    s_recvPktSz = BuildChannelDataPacket(pkt, ssh->channelList->channel,
+            0xAA);
+    s_recvPktOff = 0;
+    (void)wolfSSH_stream_read(ssh, buf, sizeof(buf));
+    if (!ssh->highwaterFlag || ssh->rekeyTrigger
+            || !(ssh->isKeying & WOLFSSH_SELF_IS_KEYING)) {
+        result = -1981; goto done;
+    }
+    wolfSSH_free(ssh);
+    ssh = NULL;
+
+    /* The worker's start after the receive fails on a reset socket: the
+     * worker reports the failure, not the data event. */
+    s_sendRefusals = 0;
+    wolfSSH_SetIOSend(ctx, RefuseThenResetIoSend);
+    ssh = TriggerTestSession(ctx);
+    if (ssh == NULL) { result = -1982; goto done; }
+    if (wolfSSH_SetHighwater(ssh, 1) != WS_SUCCESS) {
+        result = -1983; goto done;
+    }
+    s_recvPkt = pkt;
+    s_recvPktSz = BuildChannelDataPacket(pkt, ssh->channelList->channel,
+            0xBB);
+    s_recvPktOff = 0;
+    ret = wolfSSH_worker(ssh, NULL);
+    if (ret >= 0 || ret == WS_CHAN_RXD) { result = -1984; goto done; }
+    if (wolfSSH_get_error(ssh) != WS_SOCKET_ERROR_E) {
+        result = -1985; goto done;
+    }
+    if (wolfSSH_RekeyPending(ssh) || ssh->rekeyTrigger) {
+        result = -1986; goto done;
+    }
+    wolfSSH_free(ssh);
+    ssh = NULL;
+    s_recvPkt = NULL;
+    s_recvPktSz = 0;
+    s_recvPktOff = 0;
+
+    /* The worker's own flush passes the transmit mark: the KEXINIT goes out
+     * in the same pass, not at the next call. */
+    s_sendRefusals = 1;
+    wolfSSH_SetIOSend(ctx, RefuseThenResetIoSend);
+    ssh = TriggerTestSession(ctx);
+    if (ssh == NULL) { result = -1988; goto done; }
+    ret = wolfSSH_ChannelIdSend(ssh, ssh->channelList->channel, buf,
+            sizeof(buf));
+    if ((ret != WS_WANT_WRITE && wolfSSH_get_error(ssh) != WS_WANT_WRITE)
+            || !wolfSSH_OutputPending(ssh)) {
+        result = -1989; goto done;
+    }
+    wolfSSH_SetIOSend(ctx, DiscardIoSend);
+    if (wolfSSH_SetHighwater(ssh, 1) != WS_SUCCESS) {
+        result = -1990; goto done;
+    }
+    (void)wolfSSH_worker(ssh, NULL);
+    if (!ssh->highwaterFlag || ssh->rekeyTrigger
+            || !(ssh->isKeying & WOLFSSH_SELF_IS_KEYING)) {
+        result = -1991; goto done;
+    }
+    wolfSSH_free(ssh);
+    ssh = NULL;
+
+    /* A NULL session is a bad argument, not a crash. */
+    if (wolfSSH_worker(NULL, NULL) != WS_BAD_ARGUMENT) {
+        result = -1987; goto done;
+    }
+
+    /* wolfSSH_shutdown() starts no KEXINIT in the middle of the close. With
+     * no other channel open the session is ending: the request is dropped. */
+    wolfSSH_SetIOSend(ctx, DiscardIoSend);
+    ssh = TriggerTestSession(ctx);
+    if (ssh == NULL) { result = -1972; goto done; }
+    if (wolfSSH_TriggerKeyExchange(ssh) != WS_SUCCESS) {
+        result = -1973; goto done;
+    }
+    (void)wolfSSH_shutdown(ssh);
+    if (ssh->rekeyTrigger || (ssh->isKeying & WOLFSSH_SELF_IS_KEYING)) {
+        result = -1974; goto done;
+    }
+    wolfSSH_free(ssh);
+    ssh = NULL;
+
+    /* The receive in shutdown's last worker run, after the CHANNEL_CLOSE,
+     * passes the mark: no KEXINIT goes out, and with no other channel open
+     * the request is dropped. */
+    ssh = TriggerTestSession(ctx);
+    if (ssh == NULL) { result = -2009; goto done; }
+    /* Only the receive passes the mark: the marks latch once for both
+     * directions, and a mark of 1 would fire on the teardown sends. */
+    if (wolfSSH_SetHighwater(ssh, 100000) != WS_SUCCESS) {
+        result = -2010; goto done;
+    }
+    ssh->rxCount = 100000 - 1;
+    s_recvPkt = pkt;
+    s_recvPktSz = BuildWindowAdjustPacket(pkt, ssh->channelList->channel,
+            16);
+    s_recvPktOff = 0;
+    (void)wolfSSH_shutdown(ssh);
+    if (s_recvPktOff != s_recvPktSz || !ssh->highwaterFlag
+            || ssh->rekeyTrigger || ssh->rekeyHold
+            || (ssh->isKeying & WOLFSSH_SELF_IS_KEYING)) {
+        result = -2011; goto done;
+    }
+    /* The dropped request re-arms the marks once a channel opens. */
+    if (!ssh->rekeyRearm) { result = -2015; goto done; }
+    {
+        WOLFSSH_CHANNEL* ch2 = ChannelNew(ssh, ID_CHANTYPE_SESSION, 1024,
+                1024);
+
+        if (ch2 == NULL || ChannelAppend(ssh, ch2) != WS_SUCCESS) {
+            if (ch2 != NULL)
+                ChannelDelete(ch2, ssh->ctx->heap);
+            result = -2016; goto done;
+        }
+    }
+    if (ssh->rekeyRearm || ssh->highwaterFlag || ssh->msgHighwaterFlag) {
+        result = -2017; goto done;
+    }
+    wolfSSH_free(ssh);
+    ssh = NULL;
+    s_recvPkt = NULL;
+    s_recvPktSz = 0;
+    s_recvPktOff = 0;
+
+    /* Another channel stays open, so the session goes on: the request is
+     * kept, also one that a teardown send asks for by passing the mark. */
+    ssh = TriggerTestSession(ctx);
+    if (ssh == NULL) { result = -1992; goto done; }
+    {
+        WOLFSSH_CHANNEL* ch2 = ChannelNew(ssh, ID_CHANTYPE_SESSION, 1024,
+                1024);
+
+        if (ch2 == NULL || ChannelAppend(ssh, ch2) != WS_SUCCESS) {
+            if (ch2 != NULL)
+                ChannelDelete(ch2, ssh->ctx->heap);
+            result = -2004; goto done;
+        }
+        ch2->openConfirmed = 1;
+    }
+    if (wolfSSH_SetHighwater(ssh, 1) != WS_SUCCESS) {
+        result = -1993; goto done;
+    }
+    (void)wolfSSH_shutdown(ssh);
+    if (!ssh->highwaterFlag || !ssh->rekeyTrigger
+            || (ssh->isKeying & WOLFSSH_SELF_IS_KEYING)) {
+        result = -1994; goto done;
+    }
+    wolfSSH_free(ssh);
+    ssh = NULL;
+
+    /* wolfSSH_stream_read(): a KEXINIT its receive asked for would block.
+     * The data event still stands, so the read does not report the raw
+     * WS_CHAN_RXD. */
+    s_sendRefusals = 100;
+    wolfSSH_SetIOSend(ctx, RefuseThenResetIoSend);
+    ssh = TriggerTestSession(ctx);
+    if (ssh == NULL) { result = -1995; goto done; }
+    if (wolfSSH_SetHighwater(ssh, 1) != WS_SUCCESS) {
+        result = -1996; goto done;
+    }
+    s_recvPkt = pkt;
+    s_recvPktSz = BuildChannelDataPacket(pkt, ssh->channelList->channel,
+            0xCC);
+    s_recvPktOff = 0;
+    ret = wolfSSH_stream_read(ssh, buf, sizeof(buf));
+    if (ret != WS_FATAL_ERROR || wolfSSH_get_error(ssh) != WS_WANT_WRITE
+            || ssh->rekeyTrigger
+            || !(ssh->isKeying & WOLFSSH_SELF_IS_KEYING)
+            || !wolfSSH_OutputPending(ssh)) {
+        result = -1997; goto done;
+    }
+    wolfSSH_free(ssh);
+    ssh = NULL;
+
+    /* The same with a packet that carries no data event: the read reports
+     * the owed write, not the would-block of its next receive. */
+    s_sendRefusals = 100;
+    ssh = TriggerTestSession(ctx);
+    if (ssh == NULL) { result = -2005; goto done; }
+    if (wolfSSH_SetHighwater(ssh, 1) != WS_SUCCESS) {
+        result = -1998; goto done;
+    }
+    s_recvPkt = pkt;
+    s_recvPktSz = BuildWindowAdjustPacket(pkt, ssh->channelList->channel,
+            16);
+    s_recvPktOff = 0;
+    ret = wolfSSH_stream_read(ssh, buf, sizeof(buf));
+    if (ret != WS_FATAL_ERROR || wolfSSH_get_error(ssh) != WS_WANT_WRITE
+            || !(ssh->isKeying & WOLFSSH_SELF_IS_KEYING)
+            || !wolfSSH_OutputPending(ssh)) {
+        result = -1999; goto done;
+    }
+    wolfSSH_free(ssh);
+    ssh = NULL;
+    s_recvPkt = NULL;
+    s_recvPktSz = 0;
+    s_recvPktOff = 0;
+
+    /* Stderr that passes the mark is reported once: the read keeps
+     * WS_EXTDATA, with the owed write in ssh->error. */
+    s_sendRefusals = 100;
+    ssh = TriggerTestSession(ctx);
+    if (ssh == NULL) { result = -2006; goto done; }
+    if (wolfSSH_SetHighwater(ssh, 1) != WS_SUCCESS) {
+        result = -2007; goto done;
+    }
+    s_recvPkt = pkt;
+    s_recvPktSz = BuildExtDataStderrPacket(pkt, ssh->channelList->channel,
+            0xDD);
+    s_recvPktOff = 0;
+    ret = wolfSSH_stream_read(ssh, buf, sizeof(buf));
+    if (ret != WS_EXTDATA || wolfSSH_get_error(ssh) != WS_WANT_WRITE
+            || !(ssh->isKeying & WOLFSSH_SELF_IS_KEYING)
+            || !wolfSSH_OutputPending(ssh)) {
+        result = -2008; goto done;
+    }
+    wolfSSH_free(ssh);
+    ssh = NULL;
+    s_recvPkt = NULL;
+    s_recvPktSz = 0;
+    s_recvPktOff = 0;
+
+    /* The worker's flush passes the mark with nothing to receive, and the
+     * KEXINIT would block: the worker reports the owed write. */
+    s_sendRefusals = 1;
+    wolfSSH_SetIOSend(ctx, RefuseThenResetIoSend);
+    ssh = TriggerTestSession(ctx);
+    if (ssh == NULL) { result = -2000; goto done; }
+    (void)wolfSSH_ChannelIdSend(ssh, ssh->channelList->channel, buf,
+            sizeof(buf));
+    if (!wolfSSH_OutputPending(ssh)) { result = -2001; goto done; }
+    s_sendAccepts = 1;
+    wolfSSH_SetIOSend(ctx, AcceptThenRefuseIoSend);
+    if (wolfSSH_SetHighwater(ssh, 1) != WS_SUCCESS) {
+        result = -2002; goto done;
+    }
+    (void)wolfSSH_worker(ssh, NULL);
+    s_sendAccepts = 0;
+    if (wolfSSH_get_error(ssh) != WS_WANT_WRITE
+            || !(ssh->isKeying & WOLFSSH_SELF_IS_KEYING)
+            || !wolfSSH_OutputPending(ssh)) {
+        result = -2003; goto done;
+    }
+
+done:
+    s_sendRefusals = 0;
+    s_recvPkt = NULL;
+    s_recvPktSz = 0;
+    s_recvPktOff = 0;
+    wolfSSH_free(ssh);
+    wolfSSH_CTX_free(ctx);
+    return result;
+}
+
+
+/* A rekey that starts cleanly leaves ssh->error alone. The request comes
+ * from HighwaterCheck() inside a send or a receive, and the KEXINIT goes out
+ * later in the same call, so writing WS_SUCCESS there would erase what the
+ * pass had already reported. */
 static int test_TriggerKeyExchangeKeepsError(void)
 {
     WOLFSSH_CTX* ctx = NULL;
@@ -10708,6 +11144,18 @@ static int test_TriggerKeyExchangeKeepsError(void)
         goto done;
     }
 
+    /* The KEXINIT goes out, and the status still stands. */
+    ret = SendTriggeredKexInit(ssh);
+    if (ret != WS_SUCCESS) { result = -1824; goto done; }
+    if (!(ssh->isKeying & WOLFSSH_SELF_IS_KEYING)) {
+        result = -1825;
+        goto done;
+    }
+    if (wolfSSH_get_error(ssh) != WS_CHANNEL_CLOSED) {
+        result = -1826;
+        goto done;
+    }
+
 done:
     s_recvPkt = NULL;
     s_recvPktSz = 0;
@@ -10715,6 +11163,17 @@ done:
     wolfSSH_free(ssh);
     wolfSSH_CTX_free(ctx);
     return result;
+}
+
+
+/* Asks for a key exchange and starts it, as the next wolfSSH_worker() does. */
+static int TriggerAndSendKexInit(WOLFSSH* ssh)
+{
+    int ret = wolfSSH_TriggerKeyExchange(ssh);
+
+    if (ret == WS_SUCCESS)
+        ret = SendTriggeredKexInit(ssh);
+    return ret;
 }
 
 
@@ -10739,7 +11198,7 @@ static int test_KexInitSendAwayGatesKeying(void)
     ssh = wolfSSH_new(ctx);
     if (ssh == NULL) { result = -1926; goto done; }
 
-    ret = wolfSSH_TriggerKeyExchange(ssh);
+    ret = TriggerAndSendKexInit(ssh);
     if (ret != WS_SOCKET_ERROR_E) { result = -1927; goto done; }
     if (wolfSSH_RekeyPending(ssh)) { result = -1928; goto done; }
     if (wolfSSH_OutputPending(ssh)) { result = -1929; goto done; }
@@ -10752,7 +11211,7 @@ static int test_KexInitSendAwayGatesKeying(void)
     ssh = wolfSSH_new(ctx);
     if (ssh == NULL) { result = -1930; goto done; }
 
-    ret = wolfSSH_TriggerKeyExchange(ssh);
+    ret = TriggerAndSendKexInit(ssh);
     if (ret != WS_WANT_WRITE) { result = -1931; goto done; }
     if (!wolfSSH_RekeyPending(ssh)) { result = -1932; goto done; }
     if (!wolfSSH_OutputPending(ssh)) { result = -1933; goto done; }
@@ -10772,7 +11231,7 @@ static int test_KexInitSendAwayGatesKeying(void)
     ssh = wolfSSH_new(ctx);
     if (ssh == NULL) { result = -1935; goto done; }
 
-    ret = wolfSSH_TriggerKeyExchange(ssh);
+    ret = TriggerAndSendKexInit(ssh);
     if (ret == WS_SUCCESS) { result = -1936; goto done; }
     if (!wolfSSH_RekeyPending(ssh)) { result = -1937; goto done; }
 
@@ -10794,7 +11253,7 @@ static int test_KexInitSendAwayGatesKeying(void)
     hc.ssh = ssh;
     wolfSSH_SetHighwaterCtx(ssh, &hc);
 
-    ret = wolfSSH_TriggerKeyExchange(ssh);
+    ret = TriggerAndSendKexInit(ssh);
     if (ret != WS_SUCCESS) { result = -1940; goto done; }
     if (hc.count != 1 || !hc.keying) { result = -1941; goto done; }
 
@@ -31283,6 +31742,10 @@ int wolfSSH_UnitTest(int argc, char** argv)
 #ifndef NO_WOLFSSH_CLIENT
     unitResult = test_HighwaterRekeyKeepsError();
     printf("HighwaterRekeyKeepsError: %s\n",
+           (unitResult == 0 ? "SUCCESS" : "FAILED"));
+    testResult = testResult || unitResult;
+    unitResult = test_TriggeredKexInitCallSites();
+    printf("TriggeredKexInitCallSites: %s\n",
            (unitResult == 0 ? "SUCCESS" : "FAILED"));
     testResult = testResult || unitResult;
 

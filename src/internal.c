@@ -710,8 +710,8 @@ static INLINE int HighwaterCheck(WOLFSSH* ssh, byte side)
 
 
     /* A mark firing on a dead session must not fail the send that fired it:
-     * this return propagates out of wolfSSH_SendPacket(). Callbacks rekey,
-     * which is gated after a disconnect, so do not fire one at all. */
+     * this return propagates out of wolfSSH_SendPacket(). Callbacks ask for
+     * a rekey, which is gated after a disconnect, so do not fire one at all. */
     if (fire && ssh->disconnected)
         fire = 0;
 
@@ -1929,6 +1929,9 @@ WOLFSSH* SshInit(WOLFSSH* ssh, WOLFSSH_CTX* ctx)
     ssh->acceptState = ACCEPT_BEGIN;
     ssh->clientState = CLIENT_BEGIN;
     ssh->isKeying    = 0; /* initial state of not keying yet */
+    ssh->rekeyTrigger = 0; /* no key exchange asked for */
+    ssh->rekeyHold = 0;
+    ssh->rekeyRearm = 0;
     ssh->sendStrictKex = ctx->sendStrictKex;
     ssh->authId      = ID_USERAUTH_PUBLICKEY;
     ssh->supportedAuth[0] = ID_USERAUTH_PUBLICKEY;
@@ -5555,6 +5558,16 @@ int ChannelAppend(WOLFSSH* ssh, WOLFSSH_CHANNEL* channel)
         ret = WS_BAD_ARGUMENT;
         WLOG(WS_LOG_DEBUG, "Leaving ChannelAppend(), ret = %d", ret);
         return ret;
+    }
+
+    /* wolfSSH_shutdown() dropped a rekey that a highwater mark asked for,
+     * and the session goes on with a new channel: re-arm the marks, so the
+     * next packet that passes one asks for the key exchange again. Only a
+     * completed exchange clears them otherwise. RFC 4253 section 9. */
+    if (ssh->rekeyRearm) {
+        ssh->rekeyRearm = 0;
+        ssh->highwaterFlag = 0;
+        ssh->msgHighwaterFlag = 0;
     }
 
     if (ssh->channelList == NULL) {
@@ -15201,9 +15214,10 @@ static int DoPacket(WOLFSSH* ssh, byte* bufferConsumed)
          * check unconditionally so the flag-set side effect and callback
          * fire on data packets (DoChannelData et al. return informational
          * status like WS_CHAN_RXD, not WS_SUCCESS). Only fold the result
-         * into ret when ret is currently WS_SUCCESS, so a rekey-trigger
-         * return (e.g. WS_WANT_WRITE from SendKexInit) does not mask a
-         * real packet error or informational status already in ret. */
+         * into ret when ret is currently WS_SUCCESS, so an error that a
+         * custom highwater callback returns does not mask a real packet
+         * error or informational status already in ret. The default
+         * callback only asks for a key exchange and sends nothing here. */
         {
             int hwRet = HighwaterCheck(ssh, WOLFSSH_HWSIDE_RECEIVE);
             if (ret == WS_SUCCESS)
@@ -16881,6 +16895,9 @@ int SendKexInit(WOLFSSH* ssh)
         /* Set self is keying flag once the KEX init is sent or queued, before
          * HighwaterCheck() can run a callback that reads it. */
         ssh->isKeying |= WOLFSSH_SELF_IS_KEYING;
+        /* This exchange answers any request not yet started, such as when
+         * the peer's KEXINIT came first. */
+        ssh->rekeyTrigger = 0;
     }
     else {
         PurgePacket(ssh);
@@ -16890,6 +16907,36 @@ int SendKexInit(WOLFSSH* ssh)
         ret = HighwaterCheck(ssh, WOLFSSH_HWSIDE_TRANSMIT);
 
     WLOG(WS_LOG_DEBUG, "Leaving SendKexInit(), ret = %d", ret);
+    return ret;
+}
+
+
+/* Sends the KEXINIT that wolfSSH_TriggerKeyExchange() asked for. Call it only
+ * from the top of a public call, never under wolfSSH_SendPacket(): that is
+ * what keeps a highwater callback that asks for a rekey from reentering the
+ * send path. A failure records its code in ssh->error, as a send does.
+ * Returns WS_SUCCESS when there is nothing to start. */
+int SendTriggeredKexInit(WOLFSSH* ssh)
+{
+    int ret = WS_SUCCESS;
+
+    /* wolfSSH_shutdown() decides at its end what happens to a request made
+     * while it tears a channel down. */
+    if (ssh == NULL || !ssh->rekeyTrigger || ssh->rekeyHold)
+        return WS_SUCCESS;
+
+    ssh->rekeyTrigger = 0;
+
+    /* A key exchange already running rekeys anyway, such as one the peer
+     * started after the request. A dead session cannot rekey. */
+    if (ssh->isKeying != 0 || ssh->disconnected)
+        return WS_SUCCESS;
+
+    WLOG(WS_LOG_DEBUG, "Starting the requested key exchange");
+    ret = SendKexInit(ssh);
+    if (ret != WS_SUCCESS)
+        ssh->error = ret;
+
     return ret;
 }
 
@@ -24967,7 +25014,12 @@ int SendChannelData(WOLFSSH* ssh, word32 channelId,
     if (ret == WS_SUCCESS && wolfSSH_OutputPending(ssh))
         ret = wolfSSH_SendPacket(ssh);
 
-    /* The flush can start a key exchange */
+    /* Start a key exchange that was asked for, before the call or by the
+     * flush's highwater callback. It holds the data. This is not under
+     * wolfSSH_SendPacket(), so it does not reenter the send path. */
+    if (ret == WS_SUCCESS)
+        ret = SendTriggeredKexInit(ssh);
+
     if (ret == WS_SUCCESS && ssh->isKeying) {
         ssh->error = WS_REKEYING;
         ret = WS_REKEYING;
@@ -25078,7 +25130,12 @@ int SendChannelExtendedData(WOLFSSH* ssh, word32 channelId,
     if (ret == WS_SUCCESS && wolfSSH_OutputPending(ssh))
         ret = wolfSSH_SendPacket(ssh);
 
-    /* The flush can start a key exchange */
+    /* Start a key exchange that was asked for, before the call or by the
+     * flush's highwater callback. It holds the data. This is not under
+     * wolfSSH_SendPacket(), so it does not reenter the send path. */
+    if (ret == WS_SUCCESS)
+        ret = SendTriggeredKexInit(ssh);
+
     if (ret == WS_SUCCESS && ssh->isKeying) {
         ssh->error = WS_REKEYING;
         ret = WS_REKEYING;

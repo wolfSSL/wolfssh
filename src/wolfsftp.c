@@ -612,8 +612,9 @@ static int wolfSSH_SFTP_buffer_send(WOLFSSH* ssh, WS_SFTP_BUFFER* buffer)
     }
 
     /* Best-effort: drive the worker while a rekey or full window blocks sending.
-     * Also checks ssh->isKeying for a rekey triggered by a receive
-     * (HighwaterCheck) where ssh->error holds a different code. If the window is
+     * Also checks ssh->isKeying for a rekey that a receive started (the
+     * peer's KEXINIT, or a highwater mark the worker acted on) where
+     * ssh->error holds a different code. If the window is
      * still full after this (e.g. worker returned WS_CHAN_RXD), stream_send
      * returns WS_WINDOW_FULL and the caller retries via NoticeError().
      * Termination: in non-blocking mode any status other than
