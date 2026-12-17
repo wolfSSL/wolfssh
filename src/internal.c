@@ -2077,6 +2077,14 @@ void SshResourceFree(WOLFSSH* ssh, void* heap)
     if (ssh->peerSigId) {
         WFREE(ssh->peerSigId, heap, DYNTYPE_ID);
     }
+#ifdef WOLFSSH_AGENT
+    if (ssh->agentBindMsg) {
+        WS_FORCEZERO(ssh->agentBindMsg, ssh->agentBindMsgSz);
+        WFREE(ssh->agentBindMsg, heap, DYNTYPE_STRING);
+        ssh->agentBindMsg = NULL;
+        ssh->agentBindMsgSz = 0;
+    }
+#endif
 
 #ifdef WOLFSSH_SCP
     if (ssh->scpConfirmMsg) {
@@ -9220,6 +9228,11 @@ static int DoKexDhReply(WOLFSSH* ssh, byte* buf, word32 len, word32* idx)
     enum wc_HashType hashId;
     byte scratchLen[LENGTH_SZ];
     byte kPad = 0;
+#ifdef WOLFSSH_AGENT
+    const byte* kexSig = NULL;
+    word32 kexSigSz = 0;
+    byte firstKex = 0;
+#endif
 
     WLOG(WS_LOG_DEBUG, "Entering DoKexDhReply()");
 
@@ -9402,6 +9415,11 @@ static int DoKexDhReply(WOLFSSH* ssh, byte* buf, word32 len, word32* idx)
         sig = buf + begin;
         begin += sigSz;
         *idx = begin;
+#ifdef WOLFSSH_AGENT
+        /* The verify narrows sig. */
+        kexSig = sig;
+        kexSigSz = sigSz;
+#endif
 
         ret = ParsePubKey(ssh, sigKeyBlock_ptr, pubKey, pubKeySz);
         /* Generate and hash in the shared secret */
@@ -9437,6 +9455,9 @@ static int DoKexDhReply(WOLFSSH* ssh, byte* buf, word32 len, word32* idx)
             if (ssh->sessionIdSz == 0) {
                 WMEMCPY(ssh->sessionId, ssh->h, ssh->hSz);
                 ssh->sessionIdSz = ssh->hSz;
+            #ifdef WOLFSSH_AGENT
+                firstKex = 1;
+            #endif
             }
         }
 
@@ -9630,6 +9651,14 @@ static int DoKexDhReply(WOLFSSH* ssh, byte* buf, word32 len, word32* idx)
         }
         FreePubKey(sigKeyBlock_ptr);
     }
+
+#ifdef WOLFSSH_AGENT
+    /* For binding the agent to the session */
+    if (ret == WS_SUCCESS && firstKex) {
+        ret = wolfSSH_AGENT_SaveSessionBind(ssh, pubKey, pubKeySz,
+                kexSig, kexSigSz);
+    }
+#endif
 
     if (ret == WS_SUCCESS) {
         /* If we aren't using an ML-KEM hybrid, use padding. */

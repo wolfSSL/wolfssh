@@ -3630,6 +3630,92 @@ static void TestStrictKexResetsSequenceNumbersOnRekey(void)
     AssertRekeyResetsSequenceNumbers(0);
 }
 
+#ifdef WOLFSSH_AGENT
+/* F-13400: the client saves a session bind from the first KEX, with the
+ * whole signature; a rekey keeps it. */
+static void TestAgentSessionBindSavedAtFirstKex(void)
+{
+    static const char bindName[] = "session-bind@openssh.com";
+    KexReplyHarness harness;
+    KexReplyRunResult result;
+    byte saved[4096];
+    word32 savedSz;
+    const byte* field;
+    word32 fieldSz;
+    word32 idx = 0;
+    word32 len;
+    const byte* reply;
+    word32 replySz;
+    word32 replyIdx = 0;
+    const byte* hostKey;
+    word32 hostKeySz;
+    const byte* sig;
+    word32 sigSz;
+
+    /* Renaming the signature to its own name passes the KEX reply through
+     * as sent and leaves a copy of it in the mutator's scratch. */
+    InitKexReplyHarness(&harness, REGRESS_DEFAULT_KEY_ALGO,
+            REGRESS_DEFAULT_KEY_PATH, 1, REGRESS_DEFAULT_KEY_ALGO);
+    RunKexReplyHandshake(&harness, &result);
+    AssertTrue(result.clientSuccess);
+    AssertTrue(result.serverSuccess);
+    AssertIntEQ(harness.mutator.mutatedPackets, 1);
+    replySz = ReadUint32(harness.mutator.scratch) + UINT32_SZ;
+    AssertTrue(replySz <= harness.mutator.scratchSz);
+    AssertIntEQ(LocateSinglePacketPayload(harness.mutator.scratch, replySz,
+            MSGID_KEXDH_REPLY, &reply, &replySz), 1);
+    AssertIntEQ(GetStringRef(&hostKeySz, &hostKey, reply, replySz, &replyIdx),
+            WS_SUCCESS);
+    /* f */
+    AssertIntEQ(GetStringRef(&fieldSz, &field, reply, replySz, &replyIdx),
+            WS_SUCCESS);
+    AssertIntEQ(GetStringRef(&sigSz, &sig, reply, replySz, &replyIdx),
+            WS_SUCCESS);
+
+    /* Client only */
+    AssertNull(harness.server->agentBindMsg);
+    AssertNotNull(harness.client->agentBindMsg);
+    savedSz = harness.client->agentBindMsgSz;
+    AssertTrue(savedSz <= sizeof(saved));
+    WMEMCPY(saved, harness.client->agentBindMsg, savedSz);
+
+    AssertIntEQ(GetUint32(&len, saved, savedSz, &idx), WS_SUCCESS);
+    AssertIntEQ(len, savedSz - LENGTH_SZ);
+    AssertIntEQ(saved[idx++], MSGID_AGENT_EXTENSION);
+    AssertIntEQ(GetStringRef(&fieldSz, &field, saved, savedSz, &idx),
+            WS_SUCCESS);
+    AssertIntEQ(fieldSz, sizeof(bindName) - 1);
+    AssertIntEQ(WMEMCMP(field, bindName, fieldSz), 0);
+    /* host key */
+    AssertIntEQ(GetStringRef(&fieldSz, &field, saved, savedSz, &idx),
+            WS_SUCCESS);
+    AssertIntEQ(fieldSz, hostKeySz);
+    AssertIntEQ(WMEMCMP(field, hostKey, fieldSz), 0);
+    /* session identifier */
+    AssertIntEQ(GetStringRef(&fieldSz, &field, saved, savedSz, &idx),
+            WS_SUCCESS);
+    AssertIntEQ(fieldSz, harness.client->sessionIdSz);
+    AssertIntEQ(WMEMCMP(field, harness.client->sessionId, fieldSz), 0);
+    /* signature, whole */
+    AssertIntEQ(GetStringRef(&fieldSz, &field, saved, savedSz, &idx),
+            WS_SUCCESS);
+    AssertIntEQ(fieldSz, sigSz);
+    AssertIntEQ(WMEMCMP(field, sig, fieldSz), 0);
+    /* is_forwarding, last */
+    AssertIntEQ(idx + BOOLEAN_SZ, savedSz);
+    AssertIntEQ(saved[idx], 1);
+
+    AssertIntEQ(wolfSSH_TriggerKeyExchange(harness.client), WS_SUCCESS);
+    PumpDuplexPair(&harness);
+    AssertIntEQ(harness.client->isKeying, 0);
+    AssertIntEQ(harness.server->isKeying, 0);
+    AssertIntEQ(harness.client->agentBindMsgSz, savedSz);
+    AssertIntEQ(WMEMCMP(harness.client->agentBindMsg, saved, savedSz), 0);
+
+    FreeKexReplyHarness(&harness);
+}
+#endif /* WOLFSSH_AGENT */
+
 /* Run both ends like PumpDuplexPair(), but record the first fatal error on
  * each side instead of asserting, so a test can look at how a broken rekey
  * ended. Stops once both queues are empty and neither side is keying, or
@@ -6717,6 +6803,37 @@ static void TestAgentRelayChannelRejectsZeroLength(void)
 }
 
 
+/* Stitches the CHANNEL_DATA the relay sent since outBefore back into one
+ * buffer. Unencrypted packets: 4 length, 1 padding, 1 msg id, 4 channel id,
+ * then the SSH string holding this piece of the reply. Returns its size. */
+static word32 AgentRelayCollectReply(AgentRelayHarness* harness,
+        word32 outBefore, byte* reply, word32 replyBufSz, word32* dataPkts)
+{
+    word32 idx = outBefore;
+    word32 replySz = 0;
+    word32 pkts = 0;
+
+    while (idx + LENGTH_SZ < harness->base.io.outSz) {
+        word32 pktSz = ReadUint32(harness->base.io.out + idx);
+
+        if (harness->base.io.out[idx + 5] == MSGID_CHANNEL_DATA) {
+            word32 dataSz = ReadUint32(harness->base.io.out + idx + 10);
+
+            AssertTrue(replySz + dataSz <= replyBufSz);
+            WMEMCPY(reply + replySz, harness->base.io.out + idx + 14, dataSz);
+            replySz += dataSz;
+            pkts++;
+        }
+        idx += LENGTH_SZ + pktSz;
+    }
+
+    if (dataPkts != NULL)
+        *dataPkts = pkts;
+
+    return replySz;
+}
+
+
 /* The agent's reply goes back out on the channel as CHANNEL_DATA carrying
  * exactly the reply bytes, in several packets because the test caps the
  * peer's max packet size. */
@@ -6727,9 +6844,8 @@ static void TestAgentRelayChannelReplyReachesChannel(void)
     byte msg[36];
     word32 msgSz;
     word32 outBefore;
-    word32 idx;
-    word32 replySz = 0;
-    word32 dataPkts = 0;
+    word32 replySz;
+    word32 dataPkts;
     int calls = 1;
     int ret;
 
@@ -6752,24 +6868,8 @@ static void TestAgentRelayChannelReplyReachesChannel(void)
     AssertIntEQ(ret, WS_SUCCESS);
     AssertTrue(calls > 1);
 
-    /* Unencrypted packets: 4 length, 1 padding, 1 msg id, 4 channel id, then
-     * the SSH string holding this piece of the reply. Stitch them back into
-     * one buffer and compare that against what the agent handed over. */
-    idx = outBefore;
-    while (idx + LENGTH_SZ < harness.base.io.outSz) {
-        word32 pktSz = ReadUint32(harness.base.io.out + idx);
-
-        if (harness.base.io.out[idx + 5] == MSGID_CHANNEL_DATA) {
-            word32 dataSz = ReadUint32(harness.base.io.out + idx + 10);
-
-            AssertTrue(replySz + dataSz <= sizeof(reply));
-            WMEMCPY(reply + replySz, harness.base.io.out + idx + 14, dataSz);
-            replySz += dataSz;
-            dataPkts++;
-        }
-        idx += LENGTH_SZ + pktSz;
-    }
-
+    replySz = AgentRelayCollectReply(&harness, outBefore, reply,
+            sizeof(reply), &dataPkts);
     AssertTrue(dataPkts > 1);
     AssertIntEQ(replySz, harness.agentIo.responseSz);
     AssertIntEQ(WMEMCMP(reply, harness.agentIo.response, replySz), 0);
@@ -6858,6 +6958,147 @@ static void TestAgentRelayChannelReconnectsOnDeadSocket(void)
                 harness.channel->channel), WS_SUCCESS);
     AssertIntEQ(harness.agentIo.writeCalls, 2);
     AssertIntEQ(harness.agentIo.writtenSz, msgSz);
+
+    FreeChannelOpenHarness(&harness.base);
+}
+
+
+/* F-13400: bind data as a first KEX leaves it, and an agent that answers
+ * the bind with bindReplyId before the harness's canned reply. Returns the
+ * size of the bind's reply. */
+static word32 AgentRelaySetBind(AgentRelayHarness* harness, byte bindReplyId)
+{
+    static const byte hostKey[] = { 0, 0, 0, 7, 's', 's', 'h', '-', 'f',
+        'a', 'k', 0xaa, 0xbb };
+    static const byte sig[] = { 0, 0, 0, 3, 'f', 'a', 'k', 0, 0, 0, 2,
+        0xcc, 0xdd };
+    WOLFSSH* ssh = harness->base.ssh;
+    AgentRelayIo* io = &harness->agentIo;
+    byte body[8];
+    word32 idx;
+
+    ssh->sessionIdSz = WC_SHA256_DIGEST_SIZE;
+    WMEMSET(ssh->sessionId, 0x33, ssh->sessionIdSz);
+    AssertIntEQ(wolfSSH_AGENT_SaveSessionBind(ssh, hostKey, sizeof(hostKey),
+            sig, sizeof(sig)), WS_SUCCESS);
+
+    idx = AppendUint32(io->response, sizeof(io->response), 0, MSG_ID_SZ);
+    idx = AppendByte(io->response, sizeof(io->response), idx, bindReplyId);
+    WMEMSET(body, 0xF0, sizeof(body));
+    io->responseSz = AppendBlob(io->response, sizeof(io->response), idx,
+            body, sizeof(body));
+
+    return idx;
+}
+
+
+/* The relay binds a new agent connection as forwarded before the first
+ * request, keeps the bind's reply off the channel, and binds once: neither
+ * resuming a held reply nor the next request binds again. */
+static void TestAgentRelayChannelBindsSession(void)
+{
+    AgentRelayHarness harness;
+    byte reply[AGENT_RELAY_TEST_SZ];
+    byte msg[36];
+    word32 msgSz;
+    word32 bindSz;
+    word32 bindRspSz;
+    word32 outBefore;
+    word32 replySz;
+    word32 peerMaxPacketSz;
+    int calls = 1;
+    int ret;
+
+    InitAgentRelayHarness(&harness);
+    bindRspSz = AgentRelaySetBind(&harness, MSGID_AGENT_SUCCESS);
+    bindSz = harness.base.ssh->agentBindMsgSz;
+    /* Small enough that the reply takes several calls */
+    peerMaxPacketSz = harness.channel->peerMaxPacketSz;
+    harness.channel->peerMaxPacketSz = 5;
+    msgSz = BuildAgentMessage(msg, sizeof(msg), 32, 0x4B);
+    outBefore = harness.base.io.outSz;
+
+    AssertIntEQ(ChannelPutData(harness.channel, msg, msgSz), WS_SUCCESS);
+    ret = wolfSSH_AGENT_RelayChannel(harness.base.ssh,
+            harness.channel->channel);
+    while (ret == WS_WANT_WRITE && ++calls < 64) {
+        ret = wolfSSH_AGENT_RelayChannel(harness.base.ssh,
+                harness.channel->channel);
+    }
+    AssertIntEQ(ret, WS_SUCCESS);
+    AssertTrue(calls > 1);
+
+    AssertIntEQ(harness.agentIo.setupCalls, 1);
+    AssertIntEQ(harness.agentIo.writtenSz, bindSz + msgSz);
+    AssertIntEQ(WMEMCMP(harness.agentIo.written,
+            harness.base.ssh->agentBindMsg, bindSz), 0);
+    AssertIntEQ(harness.agentIo.written[bindSz - 1], 1);
+    AssertIntEQ(WMEMCMP(harness.agentIo.written + bindSz, msg, msgSz), 0);
+
+    replySz = AgentRelayCollectReply(&harness, outBefore, reply,
+            sizeof(reply), NULL);
+    AssertIntEQ(replySz, harness.agentIo.responseSz - bindRspSz);
+    AssertIntEQ(WMEMCMP(reply, harness.agentIo.response + bindRspSz,
+            replySz), 0);
+
+    /* The next request goes out alone. */
+    harness.channel->peerMaxPacketSz = peerMaxPacketSz;
+    harness.agentIo.readIdx = bindRspSz;
+    harness.agentIo.writtenSz = 0;
+    AssertIntEQ(ChannelPutData(harness.channel, msg, msgSz), WS_SUCCESS);
+    AssertIntEQ(wolfSSH_AGENT_RelayChannel(harness.base.ssh,
+                harness.channel->channel), WS_SUCCESS);
+    AssertIntEQ(harness.agentIo.setupCalls, 1);
+    AssertIntEQ(harness.agentIo.writtenSz, msgSz);
+    AssertIntEQ(WMEMCMP(harness.agentIo.written, msg, msgSz), 0);
+
+    FreeChannelOpenHarness(&harness.base);
+}
+
+
+/* A reconnect partway through the relay binds the new connection before
+ * sending the request it holds, whole. */
+static void TestAgentRelayChannelRebindsOnReconnect(void)
+{
+    AgentRelayHarness harness;
+    byte reply[AGENT_RELAY_TEST_SZ];
+    byte msg[36];
+    word32 msgSz;
+    word32 bindSz;
+    word32 bindRspSz;
+    word32 outBefore;
+    word32 replySz;
+
+    InitAgentRelayHarness(&harness);
+    bindRspSz = AgentRelaySetBind(&harness, MSGID_AGENT_SUCCESS);
+    bindSz = harness.base.ssh->agentBindMsgSz;
+    msgSz = BuildAgentMessage(msg, sizeof(msg), 32, 0x4C);
+
+    AssertIntEQ(ChannelPutData(harness.channel, msg, msgSz), WS_SUCCESS);
+    AssertIntEQ(wolfSSH_AGENT_RelayChannel(harness.base.ssh,
+                harness.channel->channel), WS_SUCCESS);
+    AssertIntEQ(harness.agentIo.setupCalls, 1);
+
+    /* The socket dropped: the next write fails with nothing sent. */
+    harness.agentIo.failWriteCall = harness.agentIo.writeCalls + 1;
+    harness.agentIo.writtenSz = 0;
+    outBefore = harness.base.io.outSz;
+    AssertIntEQ(ChannelPutData(harness.channel, msg, msgSz), WS_SUCCESS);
+    AssertIntEQ(wolfSSH_AGENT_RelayChannel(harness.base.ssh,
+                harness.channel->channel), WS_SUCCESS);
+
+    AssertIntEQ(harness.agentIo.setupCalls, 2);
+    AssertIntEQ(harness.agentIo.writtenSz, bindSz + msgSz);
+    AssertIntEQ(WMEMCMP(harness.agentIo.written,
+            harness.base.ssh->agentBindMsg, bindSz), 0);
+    AssertIntEQ(harness.agentIo.written[bindSz - 1], 1);
+    AssertIntEQ(WMEMCMP(harness.agentIo.written + bindSz, msg, msgSz), 0);
+
+    replySz = AgentRelayCollectReply(&harness, outBefore, reply,
+            sizeof(reply), NULL);
+    AssertIntEQ(replySz, harness.agentIo.responseSz - bindRspSz);
+    AssertIntEQ(WMEMCMP(reply, harness.agentIo.response + bindRspSz,
+            replySz), 0);
 
     FreeChannelOpenHarness(&harness.base);
 }
@@ -27639,6 +27880,8 @@ int main(int argc, char** argv)
     TestAgentRelayChannelSetupFailure();
     TestAgentRelayChannelSendFailureIsFatal();
     TestAgentRelayChannelReconnectsOnDeadSocket();
+    TestAgentRelayChannelBindsSession();
+    TestAgentRelayChannelRebindsOnReconnect();
     TestAgentRelayChannelHoldsOnRekey();
     TestAgentRelayChannelFlushesUnderRekey();
 #if WOLFSSH_MAX_CHANNELS >= 2
@@ -28110,6 +28353,9 @@ int main(int argc, char** argv)
     TestStrictKexMarkerNotSentOnRekey();
     TestStrictKexResetsSequenceNumbers();
     TestStrictKexResetsSequenceNumbersOnRekey();
+#ifdef WOLFSSH_AGENT
+    TestAgentSessionBindSavedAtFirstKex();
+#endif
     TestSecondTriggerSendsNoKexInit();
     TestSecondHighwaterSendsNoKexInit();
     TestNullHighwaterCbRekeys();
