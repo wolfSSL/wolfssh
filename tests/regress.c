@@ -8978,6 +8978,7 @@ static void TestChannelReqCallbackKeepsNoReplyTypes(void)
     AssertIntEQ(wolfSSH_CTX_SetChannelReqAnyCb(harness.ctx,
                 RecordingChannelReqAnyCb), WS_SUCCESS);
     channel = SeedConfirmedSessionChannel(&harness);
+    AssertIntEQ(wolfSSH_SetExitStatus(harness.ssh, 3), WS_SUCCESS);
 
     tailSz = AppendUint32(tail, sizeof(tail), 0, 7);
     inSz = BuildChannelRequestPacket(channel->channel, "exit-status", 1,
@@ -8987,13 +8988,33 @@ static void TestChannelReqCallbackKeepsNoReplyTypes(void)
     AssertIntEQ(ReplyToPacket(&harness, in, inSz), 0);
     AssertIntEQ(anyReqCbCalls, 1);
     AssertIntEQ(anyReqCbWantReply, 1);
-    AssertIntEQ(harness.ssh->exitStatus, 0);
+    AssertIntEQ(harness.ssh->exitStatus, 3);
 
+    /* Granted, a server still keeps the status its application set: the
+     * command runs on the server, RFC 4254 sec 6.10. */
     anyReqCbReturn = WOLFSSH_REQ_ACCEPT;
     AssertIntEQ(ReplyToPacket(&harness, in, inSz), 0);
+    AssertIntEQ(harness.ssh->exitStatus, 3);
+
+    FreeChannelOpenHarness(&harness);
+
+#ifndef NO_WOLFSSH_CLIENT
+    /* A client takes the server's status once granted, and answers it no
+     * more than a server does. */
+    ResetAnyReqCb(WOLFSSH_REQ_ACCEPT);
+    InitChannelOpenHarnessClient(&harness, NULL, 0);
+    AssertIntEQ(wolfSSH_CTX_SetChannelReqAnyCb(harness.ctx,
+                RecordingChannelReqAnyCb), WS_SUCCESS);
+    channel = SeedConfirmedSessionChannel(&harness);
+    inSz = BuildChannelRequestPacket(channel->channel, "exit-status", 1,
+            tail, tailSz, in, sizeof(in));
+
+    AssertIntEQ(ReplyToPacket(&harness, in, inSz), 0);
+    AssertIntEQ(anyReqCbCalls, 1);
     AssertIntEQ(harness.ssh->exitStatus, 7);
 
     FreeChannelOpenHarness(&harness);
+#endif /* !NO_WOLFSSH_CLIENT */
 
 #if defined(WOLFSSH_SHELL) && defined(WOLFSSH_TERM)
     /* window-change is refused without a pty on the channel, whatever the
@@ -17141,22 +17162,19 @@ static void TestShutdownFlushesQueuedChannelClose(void)
 #endif /* !NO_WOLFSSH_CLIENT */
 
 
-/* One copy each of the channel data and the three teardown messages, in
- * order, accounting for every byte written. */
+/* One copy each of the channel data and a client's teardown, EOF then
+ * close, in order, accounting for every byte written. A client sends no
+ * exit-status, RFC 4254 sec 6.10. */
 static WS_MAYBE_UNUSED void AssertDataThenTeardownOnWire(const byte* out,
         word32 outSz)
 {
     word32 eofOff;
-    word32 reqOff;
     word32 closeOff;
 
     AssertIntEQ(ParseMsgId(out, outSz), MSGID_CHANNEL_DATA);
     eofOff = NextPacketOffset(out, outSz);
     AssertIntEQ(ParseMsgId(out + eofOff, outSz - eofOff), MSGID_CHANNEL_EOF);
-    reqOff = eofOff + NextPacketOffset(out + eofOff, outSz - eofOff);
-    AssertIntEQ(ParseMsgId(out + reqOff, outSz - reqOff),
-            MSGID_CHANNEL_REQUEST);
-    closeOff = reqOff + NextPacketOffset(out + reqOff, outSz - reqOff);
+    closeOff = eofOff + NextPacketOffset(out + eofOff, outSz - eofOff);
     AssertIntEQ(ParseMsgId(out + closeOff, outSz - closeOff),
             MSGID_CHANNEL_CLOSE);
     AssertIntEQ(outSz,
@@ -17198,7 +17216,7 @@ static void TestShutdownFlushShortSendsWithChannel(void)
     /* Channel data the socket will not take, on a session that is neither
      * disconnected nor out of channels. */
     WMEMSET(data, 'x', sizeof(data));
-    MemSendWantWriteCount = 5;
+    MemSendWantWriteCount = 4;
     AssertIntEQ(wolfSSH_stream_send(ssh, data, sizeof(data)),
             (int)sizeof(data));
     AssertIntEQ(wolfSSH_get_error(ssh), WS_WANT_WRITE);
@@ -17206,7 +17224,7 @@ static void TestShutdownFlushShortSendsWithChannel(void)
     AssertFalse(ssh->disconnected);
     AssertNotNull(ssh->channelList);
 
-    /* The flush and all three teardown sends are refused, so the unfinished
+    /* The flush and both teardown sends are refused, so the unfinished
      * flush owns the return and the whole teardown is still queued. */
     AssertIntEQ(wolfSSH_shutdown(ssh), WS_WANT_WRITE);
     AssertIntEQ(io.outSz, 0);
@@ -17266,7 +17284,7 @@ static void TestShutdownRetryFlushShortSendsWithChannel(void)
     wolfSSH_SetIOWriteCtx(ssh, &io);
 
     WMEMSET(data, 'x', sizeof(data));
-    MemSendWantWriteCount = 5;
+    MemSendWantWriteCount = 4;
     AssertIntEQ(wolfSSH_stream_send(ssh, data, sizeof(data)),
             (int)sizeof(data));
     AssertIntEQ(wolfSSH_shutdown(ssh), WS_WANT_WRITE);

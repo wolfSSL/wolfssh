@@ -11783,7 +11783,7 @@ done:
 #endif /* !NO_WOLFSSH_CLIENT && HAVE_SOCKETPAIR && WSHUTDOWN */
 
 
-#if defined(WOLFSSH_TEST_INTERNAL) && !defined(NO_WOLFSSH_SERVER)
+#ifdef WOLFSSH_TEST_INTERNAL
 static byte   s_exitCapture[512];
 static word32 s_exitCaptureSz = 0;
 
@@ -11814,8 +11814,8 @@ static word32 GetU32BE(const byte* in)
            ((word32)in[2] << 8) | (word32)in[3];
 }
 
-/* Finds the exit-status CHANNEL_REQUEST in the captured plaintext packets.
- * Returns 0 and its fields when there is exactly one. */
+/* Counts the exit-status CHANNEL_REQUESTs in the captured plaintext packets,
+ * returning the fields of the last one; -1 on a malformed capture. */
 static int FindExitStatus(word32* recipient, byte* wantReply, word32* status)
 {
     const char name[] = "exit-status";
@@ -11846,9 +11846,10 @@ static int FindExitStatus(word32* recipient, byte* wantReply, word32* status)
         off += LENGTH_SZ + pktSz;
     }
 
-    return (found == 1) ? 0 : -1;
+    return found;
 }
 
+#ifndef NO_WOLFSSH_SERVER
 /* wolfSSH_shutdown() sends the status set with wolfSSH_SetExitStatus() in an
  * exit-status request with want-reply 0 (RFC 4254 section 6.10), in every
  * build, not only with WOLFSSH_TERM or WOLFSSH_SHELL. */
@@ -11893,7 +11894,7 @@ static int test_ShutdownSendsExitStatus(void)
     /* The close reply never comes, so only the sends matter here. */
     (void)wolfSSH_shutdown(ssh);
 
-    if (FindExitStatus(&recipient, &wantReply, &status) != 0) {
+    if (FindExitStatus(&recipient, &wantReply, &status) != 1) {
         result = -2175;
         goto done;
     }
@@ -11907,7 +11908,85 @@ done:
     wolfSSH_CTX_free(ctx);
     return result;
 }
-#endif /* WOLFSSH_TEST_INTERNAL && !NO_WOLFSSH_SERVER */
+#endif /* !NO_WOLFSSH_SERVER */
+
+#ifndef NO_WOLFSSH_CLIENT
+/* The command runs on the server, so a client tearing down with
+ * wolfSSH_shutdown() or wolfSSH_stream_exit() sends no exit-status, even
+ * holding the one the server sent. The rest of the teardown still goes out.
+ * RFC 4254 section 6.10. */
+static int test_ClientSendsNoExitStatus(void)
+{
+    WOLFSSH_CTX*     ctx = NULL;
+    WOLFSSH*         ssh = NULL;
+    WOLFSSH_CHANNEL* ch;
+    word32           recipient = 0;
+    word32           status = 0;
+    byte             wantReply = 0;
+    int              useStreamExit;
+    int              result = 0;
+
+    ctx = wolfSSH_CTX_new(WOLFSSH_ENDPOINT_CLIENT, NULL);
+    if (ctx == NULL)
+        return -2200;
+    wolfSSH_SetIOSend(ctx, ExitCaptureIoSend);
+    wolfSSH_SetIORecv(ctx, ExitCaptureIoRecv);
+
+    for (useStreamExit = 0; useStreamExit <= 1 && result == 0;
+            useStreamExit++) {
+        ssh = wolfSSH_new(ctx);
+        if (ssh == NULL) { result = -2201; break; }
+        ssh->connectState = CONNECT_SERVER_USERAUTH_ACCEPT_DONE;
+
+        ch = ChannelNew(ssh, ID_CHANTYPE_SESSION, 1024, 1024);
+        if (ch == NULL) { result = -2202; break; }
+        if (ChannelAppend(ssh, ch) != WS_SUCCESS) {
+            ChannelDelete(ch, ssh->ctx->heap);
+            result = -2203;
+            break;
+        }
+        ch->openConfirmed = 1;
+        ch->peerChannel = 7;
+        ch->peerWindowSz = 1024;
+        ch->peerMaxPacketSz = 1024;
+
+        /* The status the server sent. */
+        ssh->exitStatus = 42;
+
+        s_exitCaptureSz = 0;
+        if (useStreamExit) {
+            if (wolfSSH_stream_exit(ssh, 3) != WS_SUCCESS) {
+                result = -2204;
+                break;
+            }
+        }
+        else {
+            /* The close reply never comes, so only the sends matter. */
+            (void)wolfSSH_shutdown(ssh);
+        }
+
+        if (FindExitStatus(&recipient, &wantReply, &status) != 0)
+            result = -2205;
+        else if (!PlainPacketsHaveMsg(s_exitCapture, 0, s_exitCaptureSz,
+                    MSGID_CHANNEL_EOF))
+            result = -2206;
+        else if (!PlainPacketsHaveMsg(s_exitCapture, 0, s_exitCaptureSz,
+                    MSGID_CHANNEL_CLOSE))
+            result = -2207;
+        else if (wolfSSH_GetExitStatus(ssh) != 42)
+            result = -2208;
+
+        wolfSSH_free(ssh);
+        ssh = NULL;
+    }
+
+    s_exitCaptureSz = 0;
+    wolfSSH_free(ssh);
+    wolfSSH_CTX_free(ctx);
+    return result;
+}
+#endif /* !NO_WOLFSSH_CLIENT */
+#endif /* WOLFSSH_TEST_INTERNAL */
 
 
 #ifndef NO_WOLFSSH_CLIENT
@@ -31965,6 +32044,12 @@ int wolfSSH_UnitTest(int argc, char** argv)
 #if defined(WOLFSSH_TEST_INTERNAL) && !defined(NO_WOLFSSH_SERVER)
     unitResult = test_ShutdownSendsExitStatus();
     printf("ShutdownSendsExitStatus: %s\n",
+           (unitResult == 0 ? "SUCCESS" : "FAILED"));
+    testResult = testResult || unitResult;
+#endif
+#if defined(WOLFSSH_TEST_INTERNAL) && !defined(NO_WOLFSSH_CLIENT)
+    unitResult = test_ClientSendsNoExitStatus();
+    printf("ClientSendsNoExitStatus: %s\n",
            (unitResult == 0 ? "SUCCESS" : "FAILED"));
     testResult = testResult || unitResult;
 #endif
