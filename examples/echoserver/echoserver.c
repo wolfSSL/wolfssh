@@ -130,6 +130,7 @@
     #define SOCKET_EWOULDBLOCK EWOULDBLOCK
     #define SOCKET_EAGAIN EAGAIN
     #define SOCKET_EINTR EINTR
+    #define SOCKET_EINPROGRESS EINPROGRESS
 #else
     #include <WS2tcpip.h>
     #define SOCKET_ERRNO WSAGetLastError()
@@ -138,6 +139,7 @@
     #define SOCKET_EWOULDBLOCK WSAEWOULDBLOCK
     #define SOCKET_EAGAIN WSAEWOULDBLOCK
     #define SOCKET_EINTR WSAEINTR
+    #define SOCKET_EINPROGRESS WSAEWOULDBLOCK
 #endif
 
 #ifdef WOLFSSH_WINDOWS_CERT_STORE
@@ -230,7 +232,6 @@ typedef struct WS_FwdCbActionCtx {
     char* originName;
     word16 hostPort;
     word16 originPort;
-    int isDirect;
 } WS_FwdCbActionCtx;
 #endif
 
@@ -547,6 +548,43 @@ static int wolfSSH_AGENT_DefaultActions(WS_AgentCbAction action, void* vCtx)
 
 #ifdef WOLFSSH_FWD
 
+#ifndef ECHOSERVER_FWD_CONNECT_TIMEOUT
+    /* Seconds a direct-tcpip open waits on each address of its destination.
+     * The wait runs on the session's thread, inside the setup callback. */
+    #define ECHOSERVER_FWD_CONNECT_TIMEOUT 5
+#endif
+
+/* Waits for a non-blocking connect to finish. Returns 0 once connected. */
+static int connect_wait(WS_SOCKET_T fd)
+{
+    fd_set writeFds;
+    fd_set errFds;
+    struct timeval tv;
+    int err = 0;
+    WS_SOCKLEN_T errSz = (WS_SOCKLEN_T)sizeof(err);
+    int rc;
+
+    do {
+        FD_ZERO(&writeFds);
+        FD_SET(fd, &writeFds);
+        /* Windows reports a failed connect here rather than as writable. */
+        FD_ZERO(&errFds);
+        FD_SET(fd, &errFds);
+        tv.tv_sec = ECHOSERVER_FWD_CONNECT_TIMEOUT;
+        tv.tv_usec = 0;
+        rc = select((int)fd + 1, NULL, &writeFds, &errFds, &tv);
+    } while (rc < 0 && SOCKET_ERRNO == SOCKET_EINTR);
+
+    if (rc <= 0)
+        return -1;
+    if (getsockopt(fd, SOL_SOCKET, SO_ERROR, (char*)&err, &errSz) != 0
+            || err != 0)
+        return -1;
+
+    return 0;
+}
+
+/* Returns a non-blocking socket connected to name:port, or -1. */
 static WS_SOCKET_T connect_addr(const char* name, word16 port)
 {
     WS_SOCKET_T newSocket = -1;
@@ -572,8 +610,11 @@ static WS_SOCKET_T connect_addr(const char* name, word16 port)
         if (newSocket < 0)
             continue;
 
+        tcp_set_nonblocking(&newSocket);
         if (connect(newSocket, hint->ai_addr,
-                (WS_SOCKLEN_T)hint->ai_addrlen) < 0) {
+                (WS_SOCKLEN_T)hint->ai_addrlen) < 0
+                && (SOCKET_ERRNO != SOCKET_EINPROGRESS
+                    || connect_wait(newSocket) != 0)) {
             WCLOSESOCKET(newSocket);
             newSocket = -1;
             continue;
@@ -718,34 +759,45 @@ static int wolfSSH_FwdDefaultActions(WS_FwdCbAction action, void* vCtx,
     }
 
     if (action == WOLFSSH_FWD_LOCAL_SETUP) {
-        if (!FwdDestAllowed(name, port)) {
-            char shown[65];
-            word32 i;
+        char shown[65];
+        word32 i;
 
-            /* The name is the peer's; log it bounded and printable. */
-            for (i = 0; name != NULL && name[i] != '\0'
-                    && i < sizeof(shown) - 1; i++) {
-                shown[i] = (name[i] >= ' ' && name[i] <= '~') ? name[i] : '?';
-            }
-            shown[i] = '\0';
+        /* The name is the peer's; log it bounded and printable. */
+        for (i = 0; name != NULL && name[i] != '\0'
+                && i < sizeof(shown) - 1; i++) {
+            shown[i] = (name[i] >= ' ' && name[i] <= '~') ? name[i] : '?';
+        }
+        shown[i] = '\0';
+
+        if (!FwdDestAllowed(name, port)) {
             /* The library refuses the open as administratively
              * prohibited. */
             printf("Refusing to forward to %s:%u.\n", shown, port);
             ret = WS_FWD_SETUP_E;
         }
         else {
-            fwdCbCtx->hostName = WSTRDUP(name, NULL, 0);
-            fwdCbCtx->hostPort = port;
-            fwdCbCtx->isDirect = 1;
-            appCtx->state = APP_STATE_CONNECT;
+            /* Connect before the library answers the open, so a destination
+             * that cannot be reached is refused rather than confirmed. */
+            appCtx->appFd = connect_addr(name, (word16)port);
+            if (appCtx->appFd == (WS_SOCKET_T)-1) {
+                printf("Could not connect to %s:%u.\n", shown, port);
+                ret = WS_FWD_CONNECT_E;
+            }
+            else {
+                appCtx->bufferIdx = 0;
+                appCtx->bufferOff = 0;
+                appCtx->fdIdx = 0;
+                appCtx->fdOff = 0;
+                appCtx->state = APP_STATE_CONNECTED;
+            }
         }
     }
     else if (action == WOLFSSH_FWD_LOCAL_CLEANUP) {
         /* The channel id rides in the port parameter. A channel can outlive
          * its turn in the slot, so only the holder may tear it down. */
         if (port == appCtx->channelId) {
-            /* This runs now, so the socket may already be gone: the open can
-             * fail after the setup, before anything connected. */
+            /* The destination may have closed first and taken the socket
+             * with it. */
             if (appCtx->appFd != (WS_SOCKET_T)-1) {
                 WCLOSESOCKET(appCtx->appFd);
                 appCtx->appFd = -1;
@@ -758,9 +810,6 @@ static int wolfSSH_FwdDefaultActions(WS_FwdCbAction action, void* vCtx,
                 WFREE(fwdCbCtx->originName, NULL, 0);
                 fwdCbCtx->originName = NULL;
             }
-            /* A refused connect leaves this set; retire it with the
-             * channel. */
-            fwdCbCtx->isDirect = 0;
             appCtx->state = APP_STATE_INIT;
         }
     }
@@ -870,10 +919,6 @@ static int wolfSSH_FwdDefaultActions(WS_FwdCbAction action, void* vCtx,
         }
     }
     else if (action == WOLFSSH_FWD_REMOTE_CLEANUP) {
-        /* A cancel names a remote forward. A direct forward still
-         * connecting holds the slot; leave it to its channel's close. */
-        if (fwdCbCtx->isDirect)
-            return WS_FWD_NOT_AVAILABLE;
         if (fwdCbCtx->hostName) {
             WFREE(fwdCbCtx->hostName, NULL, 0);
             fwdCbCtx->hostName = NULL;
@@ -1762,6 +1807,9 @@ static int ssh_worker(thread_ctx_t* threadCtx)
             }
             #endif /* WOLFSSH_AGENT */
             #ifdef WOLFSSH_FWD
+            /* The fwd callback connects a direct forward, and its cleanup
+             * closes one, from inside wolfSSH_worker(). */
+            fwdFd = threadCtx->fwdCtx.appFd;
             /* The fwd callback creates this listener mid-loop; re-read it
              * each pass rather than caching it. */
             if (threadCtx->fwdCtx.state == APP_STATE_LISTEN
@@ -2096,6 +2144,7 @@ static int ssh_worker(thread_ctx_t* threadCtx)
             }
             #endif /* WOLFSSH_AGENT */
             #ifdef WOLFSSH_FWD
+            fwdFd = threadCtx->fwdCtx.appFd;
             if (fwdFd >= 0
                     && threadCtx->fwdCtx.state == APP_STATE_CONNECTED) {
                 if (FD_ISSET(fwdFd, &readFds)) {
@@ -2222,8 +2271,7 @@ static int ssh_worker(thread_ctx_t* threadCtx)
                     }
                 }
             }
-            if (threadCtx->fwdCtx.state == APP_STATE_CONNECT
-                    && !threadCtx->fwdCbCtx.isDirect) {
+            if (threadCtx->fwdCtx.state == APP_STATE_CONNECT) {
                 WOLFSSH_CHANNEL* newChannel;
 
                 newChannel = wolfSSH_ChannelFwdNewRemote(ssh,
@@ -2237,21 +2285,6 @@ static int ssh_worker(thread_ctx_t* threadCtx)
                     threadCtx->fwdCtx.fdIdx = 0;
                     threadCtx->fwdCtx.fdOff = 0;
                     threadCtx->fwdCtx.state = APP_STATE_CONNECTED;
-                }
-            }
-            if (threadCtx->fwdCbCtx.isDirect) {
-                fwdFd = connect_addr(threadCtx->fwdCbCtx.hostName,
-                        threadCtx->fwdCbCtx.hostPort);
-
-                if (fwdFd > 0) {
-                    tcp_set_nonblocking(&fwdFd);
-                    threadCtx->fwdCtx.bufferIdx = 0;
-                    threadCtx->fwdCtx.bufferOff = 0;
-                    threadCtx->fwdCtx.fdIdx = 0;
-                    threadCtx->fwdCtx.fdOff = 0;
-                    threadCtx->fwdCtx.appFd = fwdFd;
-                    threadCtx->fwdCtx.state = APP_STATE_CONNECTED;
-                    threadCtx->fwdCbCtx.isDirect = 0;
                 }
             }
             #endif /* WOLFSSH_FWD */

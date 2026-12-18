@@ -650,6 +650,83 @@ if ./apps/wolfssh-options 2>/dev/null | grep -qx 'FWD'; then
     fi
 
     echo "the echoserver forwards only to allowed destinations"
+
+    # A destination that cannot be reached is refused as a failed connect
+    # (RFC 4254 section 5.1, reason 2), not confirmed. The port is one the
+    # OS just handed out and let go.
+    start_echoserver
+    closed_port=$port
+    kill -9 $server_pid 2>/dev/null
+    wait $server_pid 2>/dev/null
+    server_pid=$no_pid
+
+    run_openssh_stdio 127.0.0.1:$closed_port -F
+    stdio_status=$?
+    wait_with_limit $server_pid
+    server_pid=$no_pid
+    if [ $stdio_status -ne 255 ] ||
+        ! grep -q 'open failed: connect failed' "$client_log" ||
+        ! grep -q "Could not connect to 127.0.0.1:$closed_port\." \
+            "$work_dir/server.log"; then
+        cat "$client_log" "$work_dir/server.log"
+        fail "the echoserver didn't refuse an unreachable destination"
+    fi
+
+    # A destination that speaks first is heard before the client sends
+    # anything, on a stdio forward with no session channel beside it. The
+    # second echoserver's version line is what it says first. -A, since
+    # without a session request accept() never hands the session over.
+    case $echo_keys in
+        ecc) dest_keys=-e ;;
+        rsa) dest_keys= ;;
+        *) dest_keys="-j $work_dir/ed25519.pub" ;;
+    esac
+    rm -f "$work_dir/dest_ready"
+    ./examples/echoserver/echoserver -1 -f $dest_keys \
+        -R "$work_dir/dest_ready" > "$work_dir/dest.log" 2>&1 &
+    dest_pid=$!
+    counter=0
+    while [ ! -s "$work_dir/dest_ready" ] && [ "$counter" -lt 100 ]; do
+        sleep 0.1
+        counter=$((counter + 1))
+    done
+    [ ! -s "$work_dir/dest_ready" ] \
+        && fail "NO ready file, the destination echoserver never came up"
+    dest_port=`cat "$work_dir/dest_ready"`
+
+    start_echoserver $dest_keys -A -F
+    rm -f "$work_dir/fwd_in" "$client_out" "$client_log"
+    mkfifo "$work_dir/fwd_in" || fail "couldn't make a fifo"
+    ssh -T -W 127.0.0.1:$dest_port -p $port \
+        -o StrictHostKeyChecking=no \
+        -o UserKnownHostsFile=/dev/null \
+        -o IdentitiesOnly=yes \
+        -o PreferredAuthentications=publickey \
+        -i "$work_dir/id" hansel@127.0.0.1 \
+        < "$work_dir/fwd_in" > "$client_out" 2> "$client_log" &
+    stdio_pid=$!
+    # Held open and silent, so the client sends nothing on the channel.
+    exec 4> "$work_dir/fwd_in"
+    counter=0
+    while ! grep -q '^SSH-2.0-' "$client_out" 2>/dev/null &&
+        [ "$counter" -lt 100 ]; do
+        sleep 0.1
+        counter=$((counter + 1))
+    done
+    heard=0
+    grep -q '^SSH-2.0-' "$client_out" 2>/dev/null && heard=1
+    exec 4>&-
+    kill $stdio_pid 2>/dev/null
+    wait $stdio_pid 2>/dev/null
+    kill -9 $dest_pid 2>/dev/null
+    wait $dest_pid 2>/dev/null
+    dest_pid=$no_pid
+    if [ $heard -ne 1 ]; then
+        cat "$client_log" "$work_dir/server.log"
+        fail "a stdio forward didn't hear a destination that speaks first"
+    fi
+
+    echo "the echoserver connects a forward before confirming it"
 fi
 
 # Part 2 needs an sshd to talk to, and a host key to give it. Neither is
