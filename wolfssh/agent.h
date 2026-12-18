@@ -214,14 +214,20 @@ WOLFSSH_API int wolfSSH_AGENT_Relay(WOLFSSH* ssh,
  * same channelId must come back for the rest of either. While a reply is
  * owed it names what holds it: WS_WANT_WRITE the transport, WS_WINDOW_FULL
  * or WS_REKEYING the peer. Call again until WS_SUCCESS. Any other
- * non-success code leaves the channel unusable. */
+ * non-success code leaves the channel unusable. A client binds each new
+ * agent connection to the session first, as wolfSSH_AGENT_Relay() does. */
 WOLFSSH_API int wolfSSH_AGENT_RelayChannel(WOLFSSH* ssh, word32 channelId);
+/* Client side. Builds session-bind@openssh.com from the first KEX. */
+WOLFSSH_LOCAL int wolfSSH_AGENT_SaveSessionBind(WOLFSSH* ssh,
+        const byte* hostKey, word32 hostKeySz,
+        const byte* sig, word32 sigSz);
 /* Client side. Asks the local agent to sign digest with the key keyBlob
  * names, flags being the AGENT_SIGN_* bits, and copies the signature blob
- * it answers with into sig. On entry *sigSz is the room in sig, on return
- * the blob's size, or 0 on failure. Returns WS_SUCCESS; WS_SSH_NULL_E,
- * WS_AGENT_NULL_E or WS_BAD_ARGUMENT for a missing session, agent, sig or
- * sigSz, or a NULL digest or keyBlob with a nonzero size;
+ * it answers with into sig, first binding the connection to the session
+ * when the agent callback sets it up. On entry *sigSz is the room in sig,
+ * on return the blob's size, or 0 on failure. Returns WS_SUCCESS;
+ * WS_SSH_NULL_E, WS_AGENT_NULL_E or WS_BAD_ARGUMENT for a missing session,
+ * agent, sig or sigSz, or a NULL digest or keyBlob with a nonzero size;
  * WS_AGENT_CXN_FAIL when the agent cannot be set up, hangs up, or the
  * exchange fails part way; WS_MEMORY_E; WS_BUFFER_E when the reply declares
  * a length over WOLFSSH_AGENT_MAX_MSG_SZ or the blob is larger than *sigSz;
