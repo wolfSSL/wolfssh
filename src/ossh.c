@@ -41,6 +41,7 @@
 
 #include <wolfssl/version.h>
 #include <wolfssl/wolfcrypt/asn.h>
+#include <wolfssl/wolfcrypt/error-crypt.h>
 #include <wolfssl/wolfcrypt/hash.h>
 #include <wolfssl/wolfcrypt/signature.h>
 #ifndef WOLFSSH_NO_RSA
@@ -54,6 +55,20 @@
 #endif
 #ifndef WOLFSSH_NO_MLDSA
     #include <wolfssl/wolfcrypt/dilithium.h>
+#endif
+#ifdef WOLFSSH_PBKDF_BCRYPT
+    #include <wolfssh/pbkdf-bcrypt.h>
+#endif
+
+#ifdef NO_INLINE
+    #include <wolfssh/misc.h>
+#else
+    #define WOLFSSH_MISC_INCLUDED
+    #if defined(WOLFSSL_NUCLEUS)
+        #include "src/wolfssh_misc.c"
+    #else
+        #include "src/misc.c"
+    #endif
 #endif
 
 
@@ -524,6 +539,289 @@ int GetOpenSshPublicKey(WS_KeySignature *key,
 
 #endif /* WOLFSSH_TPM || WOLFSSH_AGENT */
 
+/* The cipher and KDF protecting an OpenSSH private key. */
+typedef struct OsshKdf {
+    byte cipherId;
+    byte kdfId;
+    const byte* salt; /* bcrypt */
+    word32 saltSz;
+    word32 rounds;
+} OsshKdf;
+
+/*
+ * Reads an OpenSSH key's ciphername, kdfname and kdfoptions, leaving
+ * *idx after them. As in OpenSSH, an unknown name is unsupported, and a
+ * cipher without a KDF or a KDF without a cipher is a bad format. The
+ * bcrypt options must hold exactly a salt and a rounds count.
+ */
+static int GetOpenSshKeyKdf(OsshKdf* kdf,
+        const byte* buf, word32 len, word32* idx)
+{
+    const byte* str = NULL;
+    const byte* opts = NULL;
+    word32 strSz = 0, optsSz = 0, optsIdx = 0;
+    int ret;
+
+    ret = GetStringRef(&strSz, &str, buf, len, idx); /* ciphername */
+    if (ret == WS_SUCCESS) {
+        kdf->cipherId = NameToId((const char*)str, strSz);
+        ret = GetStringRef(&strSz, &str, buf, len, idx); /* kdfname */
+    }
+    if (ret == WS_SUCCESS) {
+        kdf->kdfId = NameToId((const char*)str, strSz);
+        ret = GetStringRef(&optsSz, &opts, buf, len, idx); /* kdfoptions */
+    }
+    if (ret == WS_SUCCESS) {
+        if (kdf->cipherId == ID_UNKNOWN
+                || (kdf->kdfId != ID_NONE && kdf->kdfId != ID_KDF_BCRYPT)) {
+            ret = WS_UNIMPLEMENTED_E;
+        }
+        else if ((kdf->cipherId == ID_NONE) != (kdf->kdfId == ID_NONE)) {
+            ret = WS_KEY_FORMAT_E;
+        }
+    }
+    if (ret == WS_SUCCESS && kdf->kdfId == ID_KDF_BCRYPT) {
+        ret = GetStringRef(&kdf->saltSz, &kdf->salt, opts, optsSz, &optsIdx);
+        if (ret == WS_SUCCESS)
+            ret = GetUint32(&kdf->rounds, opts, optsSz, &optsIdx);
+        if (ret == WS_SUCCESS && optsIdx != optsSz)
+            ret = WS_KEY_FORMAT_E;
+    }
+
+    return ret;
+}
+
+
+#ifdef WOLFSSH_PBKDF_BCRYPT
+
+/* The key, IV and tag sizes of a cipher protecting an OpenSSH private
+ * key, or WS_UNIMPLEMENTED_E for a cipher that can't decrypt one. */
+static int GetOpenSshKeyCipherSz(byte cipherId,
+        word32* keySz, word32* ivSz, word32* tagSz)
+{
+    int ret = WS_SUCCESS;
+
+    /* Unused when every AES mode is compiled out. */
+    WOLFSSH_UNUSED(keySz);
+
+    *ivSz = AES_BLOCK_SIZE;
+    *tagSz = 0;
+
+    switch (cipherId) {
+    #ifndef WOLFSSH_NO_AES_CBC
+        case ID_AES128_CBC:
+            *keySz = AES_128_KEY_SIZE;
+            break;
+        case ID_AES192_CBC:
+            *keySz = AES_192_KEY_SIZE;
+            break;
+        case ID_AES256_CBC:
+            *keySz = AES_256_KEY_SIZE;
+            break;
+    #endif
+    #ifndef WOLFSSH_NO_AES_CTR
+        case ID_AES128_CTR:
+            *keySz = AES_128_KEY_SIZE;
+            break;
+        case ID_AES192_CTR:
+            *keySz = AES_192_KEY_SIZE;
+            break;
+        case ID_AES256_CTR:
+            *keySz = AES_256_KEY_SIZE;
+            break;
+    #endif
+    #ifndef WOLFSSH_NO_AES_GCM
+        case ID_AES128_GCM:
+        case ID_AES192_GCM:
+        case ID_AES256_GCM:
+            *keySz = (cipherId == ID_AES128_GCM) ? AES_128_KEY_SIZE :
+                     (cipherId == ID_AES192_GCM) ? AES_192_KEY_SIZE :
+                     AES_256_KEY_SIZE;
+            *ivSz = AEAD_NONCE_SZ;
+            *tagSz = AES_BLOCK_SIZE;
+            break;
+    #endif
+        default:
+            ret = WS_UNIMPLEMENTED_E;
+    }
+
+    return ret;
+}
+
+
+/* Decrypts sz bytes of in to out. A GCM tag mismatch is
+ * WS_KEY_PASSPHRASE_E, as the passphrase is the likely cause. */
+static int DecryptOpenSshKeyPriv(byte cipherId,
+        const byte* key, word32 keySz, const byte* iv, word32 ivSz,
+        const byte* tag, word32 tagSz,
+        byte* out, const byte* in, word32 sz, void* heap)
+{
+    Aes* aes;
+    int ret;
+
+    /* Unused when the AES modes that read them are compiled out. */
+    WOLFSSH_UNUSED(key);
+    WOLFSSH_UNUSED(keySz);
+    WOLFSSH_UNUSED(iv);
+    WOLFSSH_UNUSED(ivSz);
+    WOLFSSH_UNUSED(tag);
+    WOLFSSH_UNUSED(tagSz);
+    WOLFSSH_UNUSED(out);
+    WOLFSSH_UNUSED(in);
+    WOLFSSH_UNUSED(sz);
+
+    aes = (Aes*)WMALLOC(sizeof(Aes), heap, DYNTYPE_TEMP);
+    if (aes == NULL)
+        return WS_MEMORY_E;
+
+    ret = wc_AesInit(aes, heap, INVALID_DEVID);
+    if (ret == 0) {
+        switch (cipherId) {
+        #ifndef WOLFSSH_NO_AES_CBC
+            case ID_AES128_CBC:
+            case ID_AES192_CBC:
+            case ID_AES256_CBC:
+                ret = wc_AesSetKey(aes, key, keySz, iv, AES_DECRYPTION);
+                if (ret == 0)
+                    ret = wc_AesCbcDecrypt(aes, out, in, sz);
+                break;
+        #endif
+        #ifndef WOLFSSH_NO_AES_CTR
+            case ID_AES128_CTR:
+            case ID_AES192_CTR:
+            case ID_AES256_CTR:
+                ret = wc_AesSetKey(aes, key, keySz, iv, AES_ENCRYPTION);
+                if (ret == 0)
+                    ret = wc_AesCtrEncrypt(aes, out, in, sz);
+                break;
+        #endif
+        #ifndef WOLFSSH_NO_AES_GCM
+            case ID_AES128_GCM:
+            case ID_AES192_GCM:
+            case ID_AES256_GCM:
+                ret = wc_AesGcmSetKey(aes, key, keySz);
+                if (ret == 0)
+                    ret = wc_AesGcmDecrypt(aes, out, in, sz, iv, ivSz,
+                            tag, tagSz, NULL, 0);
+                if (ret == AES_GCM_AUTH_E)
+                    ret = WS_KEY_PASSPHRASE_E;
+                break;
+        #endif
+            default:
+                ret = WS_UNIMPLEMENTED_E;
+        }
+        wc_AesFree(aes);
+    }
+    if (ret < 0 && ret != WS_KEY_PASSPHRASE_E && ret != WS_UNIMPLEMENTED_E)
+        ret = WS_CRYPTO_FAILED;
+
+    WS_FORCEZERO(aes, sizeof(Aes));
+    WFREE(aes, heap, DYNTYPE_TEMP);
+
+    return ret;
+}
+
+
+/*
+ * Decrypts an encrypted openssh-key-v1 key in place and rewrites it as
+ * an unencrypted one, cipher and KDF "none", shrinking *len. An
+ * unencrypted key is left as it is.
+ */
+int DecryptOpenSshKey(byte* buf, word32* len,
+        const byte* pass, word32 passSz, void* heap)
+{
+    static const byte noneHdr[] = {
+        0x00, 0x00, 0x00, 0x04, 'n', 'o', 'n', 'e',     /* ciphername */
+        0x00, 0x00, 0x00, 0x04, 'n', 'o', 'n', 'e',     /* kdfname */
+        0x00, 0x00, 0x00, 0x00                          /* kdfoptions */
+    };
+    const char AuthMagic[] = "openssh-key-v1";
+    const word32 authMagicSz = (word32)WSTRLEN(AuthMagic) + 1; /* incl NUL */
+    byte kiv[AES_256_KEY_SIZE + AES_BLOCK_SIZE];
+    OsshKdf kdf;
+    const byte* str = NULL;
+    byte* plain = NULL;
+    word32 idx = authMagicSz, hdrEnd = 0, privIdx = 0, privSz = 0;
+    word32 keyCount = 0, keySz = 0, ivSz = 0, tagSz = 0, tailSz, oldLen;
+    int ret = WS_SUCCESS;
+
+    if (buf == NULL || len == NULL)
+        return WS_BAD_ARGUMENT;
+
+    WMEMSET(&kdf, 0, sizeof(kdf));
+
+    if (*len < authMagicSz || WMEMCMP(AuthMagic, buf, authMagicSz) != 0)
+        ret = WS_KEY_AUTH_MAGIC_E;
+    if (ret == WS_SUCCESS)
+        ret = GetOpenSshKeyKdf(&kdf, buf, *len, &idx);
+    if (ret != WS_SUCCESS || kdf.cipherId == ID_NONE)
+        return ret;
+
+    hdrEnd = idx;
+    ret = GetOpenSshKeyCipherSz(kdf.cipherId, &keySz, &ivSz, &tagSz);
+    if (ret == WS_SUCCESS)
+        ret = GetUint32(&keyCount, buf, *len, &idx); /* key count */
+    /* The structure is checked before the passphrase so a malformed key
+     * is not taken for a missing or wrong one. */
+    if (ret == WS_SUCCESS && keyCount != WOLFSSH_KEY_QUANTITY_REQ)
+        ret = WS_KEY_FORMAT_E;
+    if (ret == WS_SUCCESS)
+        ret = GetSkip(buf, *len, &idx); /* public key */
+    if (ret == WS_SUCCESS) {
+        privIdx = idx + UINT32_SZ;
+        ret = GetStringRef(&privSz, &str, buf, *len, &idx); /* private */
+    }
+    if (ret == WS_SUCCESS) {
+        if (privSz == 0 || privSz % AES_BLOCK_SIZE != 0
+                || kdf.saltSz == 0 || kdf.rounds == 0)
+            ret = WS_KEY_FORMAT_E;
+        else if (*len - idx < tagSz)
+            ret = WS_BUFFER_E;
+        else if (*len - idx > tagSz)
+            ret = WS_KEY_FORMAT_E; /* as in OpenSSH, no trailing data */
+    }
+    if (ret == WS_SUCCESS && (pass == NULL || passSz == 0))
+        ret = WS_KEY_PASSPHRASE_E;
+    if (ret == WS_SUCCESS) {
+        plain = (byte*)WMALLOC(privSz, heap, DYNTYPE_PRIVKEY);
+        if (plain == NULL)
+            ret = WS_MEMORY_E;
+    }
+    if (ret == WS_SUCCESS)
+        ret = wolfSSH_pbkdf_bcrypt(pass, passSz, kdf.salt, kdf.saltSz,
+                kdf.rounds, kiv, keySz + ivSz, heap);
+    if (ret == WS_SUCCESS)
+        ret = DecryptOpenSshKeyPriv(kdf.cipherId, kiv, keySz,
+                kiv + keySz, ivSz, buf + idx, tagSz,
+                plain, buf + privIdx, privSz, heap);
+    /* Mismatched checkints are a wrong passphrase. */
+    if (ret == WS_SUCCESS && WMEMCMP(plain, plain + UINT32_SZ, UINT32_SZ) != 0)
+        ret = WS_KEY_PASSPHRASE_E;
+    if (ret == WS_SUCCESS) {
+        /* Key count, public key and private section follow the new
+         * header; the tag after them is dropped. The old header held a
+         * cipher and a KDF name, so it is longer than noneHdr. */
+        WMEMCPY(buf + privIdx, plain, privSz);
+        tailSz = privIdx + privSz - hdrEnd;
+        oldLen = *len;
+        WMEMCPY(buf + authMagicSz, noneHdr, sizeof(noneHdr));
+        WMEMMOVE(buf + authMagicSz + sizeof(noneHdr), buf + hdrEnd, tailSz);
+        *len = authMagicSz + (word32)sizeof(noneHdr) + tailSz;
+        WS_FORCEZERO(buf + *len, oldLen - *len);
+    }
+
+    WS_FORCEZERO(kiv, sizeof(kiv));
+    if (plain != NULL) {
+        WS_FORCEZERO(plain, privSz);
+        WFREE(plain, heap, DYNTYPE_PRIVKEY);
+    }
+
+    return ret;
+}
+
+#endif /* WOLFSSH_PBKDF_BCRYPT */
+
+
 /*
  * Decodes an OpenSSH format key.
  */
@@ -533,8 +831,11 @@ int GetOpenSshKey(WS_KeySignature *key,
     const char AuthMagic[] = "openssh-key-v1";
     const word32 authMagicSz = (word32)WSTRLEN(AuthMagic) + 1; /* incl NUL */
     const byte* str = NULL;
+    OsshKdf kdf;
     word32 keyCount = 0, strSz, i;
     int ret = WS_SUCCESS;
+
+    WMEMSET(&kdf, 0, sizeof(kdf));
 
     if (len < authMagicSz || WMEMCMP(AuthMagic, buf, authMagicSz) != 0) {
         ret = WS_KEY_AUTH_MAGIC_E;
@@ -542,14 +843,21 @@ int GetOpenSshKey(WS_KeySignature *key,
 
     if (ret == WS_SUCCESS) {
         *idx += (word32)WSTRLEN(AuthMagic) + 1;
-        ret = GetSkip(buf, len, idx); /* ciphername */
+        ret = GetOpenSshKeyKdf(&kdf, buf, len, idx);
     }
 
-    if (ret == WS_SUCCESS)
-        ret = GetSkip(buf, len, idx); /* kdfname */
+    /* An encrypted key goes through DecryptOpenSshKey() first. */
+    if (ret == WS_SUCCESS && kdf.cipherId != ID_NONE) {
+    #ifdef WOLFSSH_PBKDF_BCRYPT
+        word32 keySz, ivSz, tagSz;
 
-    if (ret == WS_SUCCESS)
-        ret = GetSkip(buf, len, idx); /* kdfoptions */
+        ret = GetOpenSshKeyCipherSz(kdf.cipherId, &keySz, &ivSz, &tagSz);
+        if (ret == WS_SUCCESS)
+            ret = WS_KEY_PASSPHRASE_E;
+    #else
+        ret = WS_UNIMPLEMENTED_E;
+    #endif
+    }
 
     if (ret == WS_SUCCESS)
         ret = GetUint32(&keyCount, buf, len, idx); /* key count */

@@ -142,8 +142,11 @@ enum WS_ErrorCodes {
     WS_MLDSA_E              = -1099, /* MLDSA failure */
     WS_ED448_E              = -1100, /* Ed448 failure */
     WS_CERT_KEY_USAGE_E     = -1101, /* Cert (ext)KeyUsage not for SSH */
+    WS_CHANREQ_FAILED       = -1102, /* Peer refused a channel request */
+    WS_KEY_PASSPHRASE_E     = -1103, /* OpenSSH key passphrase missing or
+                                      * wrong */
 
-    WS_LAST_E               = WS_CERT_KEY_USAGE_E /* Update to indicate
+    WS_LAST_E               = WS_KEY_PASSPHRASE_E /* Update to indicate
                                                    * last error */
 };
 

@@ -1039,10 +1039,8 @@ static int wsShellStartCb(WOLFSSH_CHANNEL* channel, void* ctx)
         userName = wolfSSH_GetUsername(ssh);
         p_passwd = getpwnam((const char *)userName);
         if (p_passwd == NULL) {
-            /* Not actually a user on the system. */
-            #ifdef SHELL_DEBUG
-                fprintf(stderr, "user %s does not exist\n", userName);
-            #endif
+            fprintf(stderr, "Refusing a shell: %s is not a local user; "
+                    "-f echoes instead\n", userName);
             return 1;
         }
 
@@ -1050,6 +1048,8 @@ static int wsShellStartCb(WOLFSSH_CHANNEL* channel, void* ctx)
 
         if (childPid < 0) {
             /* Refuse the request; the connection carries on without it. */
+            fprintf(stderr, "Refusing a shell: forkpty() failed: %s\n",
+                    strerror(errno));
             return 1;
         }
         else if (childPid == 0) {

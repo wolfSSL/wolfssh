@@ -2186,7 +2186,7 @@ static void TestAppChannelsNoShellCbRejects(void)
      * itself: the client stopped early, and for the right reason. */
     AssertFalse(result.clientSuccess);
     AssertTrue(result.steps < REGRESS_MAX_HANDSHAKE_STEPS);
-    AssertIntEQ(result.clientErr, WS_CHANOPEN_FAILED);
+    AssertIntEQ(result.clientErr, WS_CHANREQ_FAILED);
     AssertTrue(harness.client->connectState <
             CONNECT_SERVER_CHANNEL_REQUEST_DONE);
     AssertIntEQ(harness.server->acceptState, ACCEPT_SERVER_USERAUTH_SENT);
@@ -2272,7 +2272,7 @@ static void TestAppChannelsLateEnableReturns(void)
     AssertIntEQ(wolfSSH_TestDoChannelRequest(harness.server, payShell,
             (word32)sizeof(payShell), &idx), WS_SUCCESS);
     AssertTrue(wolfSSH_worker(harness.client, NULL) < WS_SUCCESS);
-    AssertIntEQ(wolfSSH_get_error(harness.client), WS_CHANOPEN_FAILED);
+    AssertIntEQ(wolfSSH_get_error(harness.client), WS_CHANREQ_FAILED);
 
     FreeKexReplyHarness(&harness);
 }
@@ -2313,7 +2313,7 @@ static void TestSessionReqRejectedKeepsAcceptWaiting(void)
     AssertIntEQ(rejectShellReqCalls, 1);
     AssertIntEQ(rejectShellReqType, WOLFSSH_SESSION_SHELL);
     AssertFalse(result.clientSuccess);
-    AssertIntEQ(result.clientErr, WS_CHANOPEN_FAILED);
+    AssertIntEQ(result.clientErr, WS_CHANREQ_FAILED);
     AssertFalse(result.serverSuccess);
     AssertIntEQ(harness.server->acceptState,
             ACCEPT_SERVER_CHANNEL_ACCEPT_SENT);

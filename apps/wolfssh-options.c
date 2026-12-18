@@ -77,6 +77,9 @@ int main(void)
 #ifdef WOLFSSH_KEYGEN
     printf("KEYGEN\n");
 #endif
+#ifdef WOLFSSH_PBKDF_BCRYPT
+    printf("PBKDF_BCRYPT\n");
+#endif
 #ifdef WOLFSSH_KEYBOARD_INTERACTIVE
     printf("KEYBOARD_INTERACTIVE\n");
 #endif

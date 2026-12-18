@@ -48,6 +48,7 @@
 /* The Ed25519 key DER helpers arrive with asn.h, but that include is RSA-only
  * and the Ed25519 tests do not need RSA. */
 #include <wolfssl/wolfcrypt/asn_public.h>
+#include <wolfssh/pbkdf-bcrypt.h>
 
 #define WOLFSSH_TEST_HEX2BIN
 /* The socket helpers, for the drain tests. A socketpair() found by configure
@@ -874,6 +875,17 @@ static int test_GetMpint(void)
 
 #endif /* WOLFSSH_TEST_INTERNAL */
 
+#ifdef NO_INLINE
+    #include <wolfssh/misc.h>
+#else
+    #define WOLFSSH_MISC_INCLUDED
+    #if defined(WOLFSSL_NUCLEUS)
+        #include "src/wolfssh_misc.c"
+    #else
+        #include "src/misc.c"
+    #endif
+#endif
+
 
 /* Key Derivation Function (KDF) Unit Test */
 
@@ -1066,6 +1078,279 @@ static int test_KDF(void)
     defined(WOLFSSH_NO_MLDSA87) && !defined(WOLFSSH_NO_MLDSA)
     #error "WOLFSSH_NO_MLDSA must follow from all three levels being off"
 #endif
+
+
+#ifdef WOLFSSH_PBKDF_BCRYPT
+
+#ifdef WOLFSSH_TEST_INTERNAL
+/* Blowfish Unit Test */
+typedef struct {
+    word32 key[2];
+    word32 plain[2];
+    word32 cipher[2];
+} BlowfishTestVector;
+
+
+/* Eight byte keys. The first sixteen keys and plaintexts are the
+ * leading bytes of SHA-256("wolfSSH blowfish key N") and
+ * SHA-256("wolfSSH blowfish plain N"), and the last four pair
+ * "wolfSSH!" with all-zero and all-one blocks. The ciphertexts come from
+ * OpenSSL's BF-ECB. */
+static const BlowfishTestVector blowfishTestVectors[] = {
+    {{0x45546F33,0x36C07118},{0x1A39F18C,0xCE27C187},{0x7B2FEEF3,0xB0149883}},
+    {{0x51E77358,0x26C2D7FD},{0xFE9E02AC,0xE2ECE2EC},{0x16A5A90C,0x8DE3AE70}},
+    {{0x0AB25D22,0x2600F75F},{0x52F2C198,0xA7437495},{0xBC429111,0x6920FE08}},
+    {{0x085AE582,0x60208619},{0xC1DD97F4,0xFA6B6D1E},{0xC6BC3764,0x62D0D247}},
+    {{0x3D3FEB6C,0xC3CE14B5},{0xF567100A,0x44447CC9},{0xB5209841,0x965072D7}},
+    {{0xF92CF5E9,0x43D30BE5},{0xC0AD7949,0x9131C777},{0xD2629312,0x4B3E34FA}},
+    {{0xD95FCDA2,0x567C583B},{0x29CEAC63,0x9CE360BA},{0xC796171E,0xCAB1DAC6}},
+    {{0x02222B72,0xEFE33EAE},{0xC0B8E78E,0x0DEAD495},{0xC1AB0B99,0x8F7C3294}},
+    {{0xABB9D990,0xB89FA2D4},{0x12FA94FB,0x64F8E3BE},{0x62F3C5E0,0x81C7207A}},
+    {{0x8DC1D662,0x5A6B0FD7},{0xC244A537,0xB006552B},{0x5027F8D6,0x3C53114B}},
+    {{0x3D0DD9DD,0x40887CCB},{0x4816E7AF,0xA391B048},{0x99C3C1EA,0xC846DE28}},
+    {{0xBB004831,0x28C9779C},{0x4DFBCB19,0xE8B6D150},{0xE12C3797,0xF6D99AD7}},
+    {{0xA7C8D349,0xFE0A5A28},{0x738A8A01,0x9409939F},{0xDAD239B0,0x429D62FC}},
+    {{0x64BF85F9,0xC39FDB92},{0x1E013F0A,0x60E91879},{0xBEFF6173,0xEEEEAE0E}},
+    {{0xFC8ECE50,0x6AD8F726},{0xCED62AD8,0x9315C772},{0x9E64D5A2,0x5EF3F4C8}},
+    {{0xB67D0B19,0xEBFF803E},{0xCC359A1A,0x01F30A39},{0xDC5D147C,0x073A7CC4}},
+    {{0x00000000,0x00000000},{0x776F6C66,0x53534821},{0x7DEB29C0,0x68440882}},
+    {{0xFFFFFFFF,0xFFFFFFFF},{0x776F6C66,0x53534821},{0x804B3E2A,0x8B3DF23D}},
+    {{0x776F6C66,0x53534821},{0x00000000,0x00000000},{0x039A1560,0x9B30A45F}},
+    {{0x776F6C66,0x53534821},{0xFFFFFFFF,0xFFFFFFFF},{0xE0AF35D0,0x0EF42752}},
+};
+
+
+/* Keys from 1 to 72 bytes, the most Blowfish_setkey() reads. The
+ * ciphertexts come from OpenSSL's BF-ECB. */
+typedef struct {
+    const char* key;
+    word32 plain[2];
+    word32 cipher[2];
+} BlowfishKeyTestVector;
+
+static const BlowfishKeyTestVector blowfishKeyTestVectors[] = {
+    { "W",
+      {0x776F6C66,0x53534821}, {0xBA50BC9A,0x387AEEB0} },
+    { "lupus",
+      {0x426C6F77,0x66697368}, {0x22D899B3,0xB6645FED} },
+    { "gray timber w",
+      {0x38206279,0x7465732E}, {0x6EBB25E3,0x6A3D7B76} },
+    { "Canis lupus 1758",
+      {0x00010203,0xFCFDFEFF}, {0xA7E975F8,0x06BB95DC} },
+    { "thirty-two bytes of wolfSSH key!",
+      {0x7061636B,0x2072756E}, {0x7DD82F92,0xA894CA77} },
+    { "Fifty-six bytes is the most that Blowfish officially ...",
+      {0x6D617820,0x6B65792E}, {0xD9EFDB78,0x14A76F51} },
+    { "Seventy-two bytes fills the whole P-array, "
+      "which bcrypt keys this far...",
+      {0x502D6172,0x72617921}, {0xBD7C0E2A,0x061BEF8E} },
+};
+
+
+static int test_Blowfish(void)
+{
+    word32 i;
+    word32 tc = sizeof(blowfishTestVectors)/sizeof(BlowfishTestVector);
+    const BlowfishTestVector* tv = NULL;
+    blf_ctx c;
+    byte key[8];
+    word32 value[2];
+    int ret = 0;
+
+    for (i = 0, tv = blowfishTestVectors; i < tc; i++, tv++) {
+        c32toa(tv->key[0], (byte*)key);
+        c32toa(tv->key[1], (byte*)key+4);
+
+        wolfSSH_TestBlfKeyInit(&c, key, 8);
+        value[0] = tv->plain[0];
+        value[1] = tv->plain[1];
+        wolfSSH_TestBlfEnc(&c, value, 1);
+        wolfSSH_TestBlfKeyCleanup(&c);
+        if (value[0] != tv->cipher[0] || value[1] != tv->cipher[1]) {
+            fprintf(stderr, "\ttest case %u encrypt failed\n", i);
+            ret |= 1;
+        }
+
+        wolfSSH_TestBlfKeyInit(&c, key, 8);
+        value[0] = tv->cipher[0];
+        value[1] = tv->cipher[1];
+        wolfSSH_TestBlfDec(&c, value, 1);
+        wolfSSH_TestBlfKeyCleanup(&c);
+        if (value[0] != tv->plain[0] || value[1] != tv->plain[1]) {
+            fprintf(stderr, "\ttest case %u decrypt failed\n", i);
+            ret |= 1;
+        }
+    }
+
+    tc = sizeof(blowfishKeyTestVectors)/sizeof(BlowfishKeyTestVector);
+    for (i = 0; i < tc; i++) {
+        const BlowfishKeyTestVector* kv = &blowfishKeyTestVectors[i];
+        int keySz = (int)WSTRLEN(kv->key);
+
+        wolfSSH_TestBlfKeyInit(&c, (byte*)kv->key, keySz);
+        value[0] = kv->plain[0];
+        value[1] = kv->plain[1];
+        wolfSSH_TestBlfEnc(&c, value, 1);
+        if (value[0] != kv->cipher[0] || value[1] != kv->cipher[1]) {
+            fprintf(stderr, "\t%d byte key encrypt failed\n", keySz);
+            ret |= 1;
+        }
+        wolfSSH_TestBlfDec(&c, value, 1);
+        wolfSSH_TestBlfKeyCleanup(&c);
+        if (value[0] != kv->plain[0] || value[1] != kv->plain[1]) {
+            fprintf(stderr, "\t%d byte key decrypt failed\n", keySz);
+            ret |= 1;
+        }
+    }
+
+    return ret;
+}
+#endif /* WOLFSSH_TEST_INTERNAL */
+
+
+/* Expected keys come from OpenSSH's bcrypt_pbkdf() via pyca/bcrypt. */
+typedef struct {
+    const char* pw;
+    const char* salt;
+    word32 rounds;
+    const char* expectedKey;
+} PbkdfBcryptTestVector;
+
+static const PbkdfBcryptTestVector pbkdfBcryptTestVectors[] = {
+    {
+        "636F727265637420686F727365206261747465727920737461706C65",
+        "73616C7473616C7473616C7473616C74",
+        16,
+        "6CA05F9F8AAE54407BC342B3A12F9435129044B2576778CFB977A7F2BE1991E5"
+        "43B4752D5C52E8196E430E8BA8FAAA5A"
+    },
+    {
+        "70617373776F7264",
+        "73616C74",
+        1,
+        "7AF41469E52860DA49DEBFAA6A4E12A2CB857B907B2BB20D2902A9CCD424ADB1"
+    },
+    {
+        "000170617373",
+        "FFFE",
+        2,
+        "311D6626783AF83DAEEB1613420F21983013807EA0FCA4F6CBC19F7CEC4752CE"
+        "D68006B769"
+    },
+    {
+        "6C6F6E676572206B65792074657374",
+        "4E61436C",
+        3,
+        "E3D65D2623760397B0C2D44B6814B89A0551E314AF5B36CD42EC8B14C1009ADD"
+        "D1392943E628AF693070598D45D484E60E274C434EAC7700C93996EB938ED173"
+        "92BB58555FE5A860FBAA37B02134DE1B097C3BE5862BD3673091B912DE6B5C4B"
+        "8F9204B5"
+    },
+    /* One byte of key. */
+    {
+        "776F6C66535348",
+        "426C6F7766697368",
+        4,
+        "C2"
+    },
+    /* The key and IV of an aes256-ctr OpenSSH key. */
+    {
+        "686F776C20617420746865206D6F6F6E",
+        "0F1E2D3C4B5A69788796A5B4C3D2E1F0",
+        8,
+        "A8FE7B2EFF3E0DB805278D0DCD04EA8423FCA09ACC9689AF80E99F591F0BF041"
+        "CF265C44DF0B35E732E2A91F624D9FAD"
+    },
+    /* An 87 byte password and a one byte salt. */
+    {
+        "41206C6F6E6520776F6C6620686F776C73206174206D69646E69676874207768"
+        "696C6520746865207061636B20736C6565707320756E64657220746865207069"
+        "6E6573206279207468652066726F7A656E206C616B652E",
+        "78",
+        2,
+        "139A57041CF831B65EE2A0E4E87B028B3EC24D1B6D366B1E0C30B99DCF9E60B4"
+        "0CA8AACF66605F587AC0CB4FBB76F2685BD6051267A749EA4161F371EE218C17"
+    },
+    /* A NUL password, a 64 byte salt, and 65 bytes of key, one past the
+     * stride of two. */
+    {
+        "00",
+        "5468652073616C7420686572652069732073697874792D666F75722062797465"
+        "73206C6F6E672C20612066756C6C205348412D35313220626C6F636B21212121",
+        1,
+        "D6102400FA16F9C4AB1ABF60DD1A24F37CEA87A3DC8D789C3CD44860D513B81C"
+        "2F6CEA25AEA25481A4BAD69BA633ED61579FB4A91EE48B73198676BBAA052B69"
+        "91"
+    },
+    {
+        "6C75707573",
+        "64656E",
+        32,
+        "D48B4FF5CB1E2FC5F3179954E2F87A8FF64717B3038387A8471DD8AAB7B0AAEE"
+        "0D63FD4F653487834ECD35E08F90DD63AA4E635DD496FDA3F901983B3D7727DD"
+        "028351DA6203D4FBBF1B13B371AD08116D48312EB0044F5A4A4B22245EACA7F9"
+        "B9AFC794"
+    },
+};
+
+
+static int test_pbkdf_bcrypt(void)
+{
+    word32 i;
+    word32 tc = sizeof(pbkdfBcryptTestVectors)/sizeof(PbkdfBcryptTestVector);
+    const PbkdfBcryptTestVector* tv = NULL;
+    byte* pw = NULL;
+    byte* salt = NULL;
+    byte* eKey = NULL;
+    word32 pwSz = 0, saltSz = 0, eKeySz = 0;
+    byte cKey[100];
+    int ret;
+    int result = 0;
+
+    for (i = 0, tv = pbkdfBcryptTestVectors; i < tc; i++, tv++) {
+        ret = ConvertHexToBin(tv->pw, &pw, &pwSz,
+                              tv->salt, &salt, &saltSz,
+                              tv->expectedKey, &eKey, &eKeySz,
+                              NULL, NULL, NULL);
+        if (ret != 0 || eKey == NULL || eKeySz > sizeof(cKey)) {
+            fprintf(stderr, "\ttest case %u could not convert\n", i);
+            result = 1;
+            break;
+        }
+
+        ret = wolfSSH_pbkdf_bcrypt(pw, pwSz, salt, saltSz, tv->rounds,
+                cKey, eKeySz, NULL);
+        if (ret != WS_SUCCESS) {
+            fprintf(stderr, "\ttest case %u failed, ret = %d\n", i, ret);
+            result = 1;
+        }
+        else if (WMEMCMP(cKey, eKey, eKeySz) != 0) {
+            fprintf(stderr, "\ttest case %u output mismatch\n", i);
+            result = 1;
+        }
+
+        FreeBins(pw, salt, eKey, NULL);
+        pw = NULL;
+        salt = NULL;
+        eKey = NULL;
+    }
+
+    if (wolfSSH_pbkdf_bcrypt((const byte*)"pw", 2, (const byte*)"salt", 4,
+                0, cKey, sizeof(cKey), NULL) != WS_BAD_ARGUMENT) {
+        fprintf(stderr, "\tzero rounds accepted\n");
+        result = 1;
+    }
+    if (wolfSSH_pbkdf_bcrypt((const byte*)"pw", 2, (const byte*)"salt", 4,
+                1, cKey, 0, NULL) != WS_BAD_ARGUMENT) {
+        fprintf(stderr, "\tzero key size accepted\n");
+        result = 1;
+    }
+
+    return result;
+}
+
+#endif /* WOLFSSH_PBKDF_BCRYPT */
+
 
 /* Key Generation Unit Test */
 
@@ -1555,7 +1840,8 @@ static int test_IdentifyOpenSshKeyUnknownName(void)
 #endif /* WOLFSSH_TEST_INTERNAL */
 
 
-#if defined(WOLFSSH_TEST_INTERNAL) && !defined(WOLFSSH_NO_ED25519)
+#if defined(WOLFSSH_TEST_INTERNAL) && \
+    (!defined(WOLFSSH_NO_ED25519) || !defined(WOLFSSH_NO_AES_CTR))
 static word32 OsshTest_PutString(byte* out, const byte* s, word32 sSz)
 {
     out[0] = (byte)(sSz >> 24);
@@ -1566,7 +1852,329 @@ static word32 OsshTest_PutString(byte* out, const byte* s, word32 sSz)
         WMEMCPY(out + UINT32_SZ, s, sSz);
     return UINT32_SZ + sSz;
 }
+#endif
 
+
+#if defined(WOLFSSH_TEST_INTERNAL) && !defined(WOLFSSH_NO_AES_CTR)
+/* GetOpenSshKey reads the cipher and KDF from a key's header. An
+ * encrypted key needs a passphrase (WS_UNIMPLEMENTED_E without
+ * WOLFSSH_PBKDF_BCRYPT), an unknown name is WS_UNIMPLEMENTED_E, a cipher and
+ * KDF that disagree on "none" are WS_KEY_FORMAT_E, and bcrypt needs a
+ * salt and rounds and nothing more. Every case stops in the header, so
+ * the blob ends after kdfoptions. */
+static int test_OpenSshKeyKdfHeader(void)
+{
+    static const char magic[] = "openssh-key-v1";
+    static const byte bcryptOpts[] = {
+        0x00, 0x00, 0x00, 0x10,                         /* salt */
+        0x6f, 0x3e, 0x2a, 0x91, 0x0c, 0x55, 0xd7, 0x18,
+        0xa4, 0x7b, 0x33, 0xe0, 0x9f, 0x12, 0xc6, 0x48,
+        0x00, 0x00, 0x00, 0x10,                         /* rounds */
+        0x00                                            /* extra */
+    };
+    #define OPTS_SZ (sizeof(bcryptOpts) - 1) /* without the extra byte */
+    static const struct {
+        const char* name;
+        const char* cipher;
+        const char* kdf;
+        word32 optsSz;
+        int expect;
+    } cases[] = {
+        { "aes256-ctr with bcrypt", "aes256-ctr", "bcrypt",
+        #ifdef WOLFSSH_PBKDF_BCRYPT
+          OPTS_SZ, WS_KEY_PASSPHRASE_E },
+        #else
+          OPTS_SZ, WS_UNIMPLEMENTED_E },
+        #endif
+        { "unknown cipher", "foo-ctr", "bcrypt",
+          OPTS_SZ, WS_UNIMPLEMENTED_E },
+        { "unknown kdf", "aes256-ctr", "scrypt",
+          OPTS_SZ, WS_UNIMPLEMENTED_E },
+        { "cipher without kdf", "aes256-ctr", "none",
+          0, WS_KEY_FORMAT_E },
+        { "kdf without cipher", "none", "bcrypt",
+          OPTS_SZ, WS_KEY_FORMAT_E },
+        { "bcrypt, no options", "aes256-ctr", "bcrypt",
+          0, WS_BUFFER_E },
+        { "bcrypt, short salt", "aes256-ctr", "bcrypt",
+          UINT32_SZ + 8, WS_BUFFER_E },
+        { "bcrypt, no rounds", "aes256-ctr", "bcrypt",
+          OPTS_SZ - UINT32_SZ, WS_BUFFER_E },
+        { "bcrypt, byte after rounds", "aes256-ctr", "bcrypt",
+          OPTS_SZ + 1, WS_KEY_FORMAT_E },
+    };
+    byte blob[128];
+    WS_KeySignature keySig;
+    word32 blobSz, idx, i;
+    int ret, result = 0;
+
+    for (i = 0; i < (word32)(sizeof(cases) / sizeof(cases[0])); i++) {
+        WMEMCPY(blob, magic, sizeof(magic));
+        blobSz = sizeof(magic);
+        blobSz += OsshTest_PutString(blob + blobSz,
+                (const byte*)cases[i].cipher,
+                (word32)WSTRLEN(cases[i].cipher));
+        blobSz += OsshTest_PutString(blob + blobSz,
+                (const byte*)cases[i].kdf, (word32)WSTRLEN(cases[i].kdf));
+        blobSz += OsshTest_PutString(blob + blobSz, bcryptOpts,
+                cases[i].optsSz);
+
+        WMEMSET(&keySig, 0, sizeof(keySig));
+        keySig.keyId = ID_NONE;
+        idx = 0;
+        ret = GetOpenSshKey(&keySig, blob, blobSz, &idx);
+        if (ret != cases[i].expect) {
+            printf("OpenSshKeyKdfHeader: %s: ret %d, expected %d\n",
+                    cases[i].name, ret, cases[i].expect);
+            result = -1730;
+        }
+        wolfSSH_KEY_clean(&keySig);
+    }
+
+    #undef OPTS_SZ
+    return result;
+}
+#endif /* WOLFSSH_TEST_INTERNAL && !WOLFSSH_NO_AES_CTR */
+
+
+#if defined(WOLFSSH_TEST_INTERNAL) && defined(WOLFSSH_PBKDF_BCRYPT) && \
+    !defined(WOLFSSH_NO_ED25519)
+/* Ed25519 keys from ssh-keygen -a 4, the encrypted ones with the
+ * passphrase "secret". */
+#ifndef WOLFSSH_NO_AES_CTR
+static const char osshEncCtrKey[] =
+    "-----BEGIN OPENSSH PRIVATE KEY-----\n"
+    "b3BlbnNzaC1rZXktdjEAAAAACmFlczI1Ni1jdHIAAAAGYmNyeXB0AAAAGAAAABBUHbFHc5\n"
+    "WVigFJ4BeiixFjAAAABAAAAAEAAAAzAAAAC3NzaC1lZDI1NTE5AAAAIAfMOKdZIDEOp24o\n"
+    "EeZpaaazQmkOQNG19I17cJgvHkPlAAAAkFQF480wKb6tZZZzQvqVALEyGxzVy3e7Wtx+Me\n"
+    "S08I5wx16CNX0TCb0Kt9caTiUjKBe5dUhWGapDXIENd1PcUlsTRk1v9zWmWxYZqBZVXr8D\n"
+    "Do9EOa3GPefYEJEIG5jNi0+iPK6sCxjBH0o7IxYQ7A24kN2u2+ZA7rA3C2i3tihW0P5wwU\n"
+    "nlUk6myAx43Gg4DA==\n"
+    "-----END OPENSSH PRIVATE KEY-----\n";
+static const char osshEncCtr128Key[] =
+    "-----BEGIN OPENSSH PRIVATE KEY-----\n"
+    "b3BlbnNzaC1rZXktdjEAAAAACmFlczEyOC1jdHIAAAAGYmNyeXB0AAAAGAAAABAbjwnUEH\n"
+    "z4PLmCMzb/QC8FAAAABAAAAAEAAAAzAAAAC3NzaC1lZDI1NTE5AAAAIEK3C4kCy9K0hlM0\n"
+    "vUgcOUKK30KL1lb3VFA28cTBDowqAAAAkBKw7pTsWXY5Vj5q2YEnbGG2dE0VkifN5ihpjb\n"
+    "1UGErdGwJBAM9lB5MkS1x+sCJ0MX5tJzkpKR8FIVpqQvyo+gKTxWeFuK4o18vAAZTKpQGT\n"
+    "6tf1gzz9N+qaErjKhAftLBjkDtDhu5GzlyLPpfSD8e6BCuhKUjmC351okdrt7RJWJ+1Jxt\n"
+    "sBIKFJzfzcfJfoag==\n"
+    "-----END OPENSSH PRIVATE KEY-----\n";
+#endif
+#ifndef WOLFSSH_NO_AES_CBC
+static const char osshEncCbcKey[] =
+    "-----BEGIN OPENSSH PRIVATE KEY-----\n"
+    "b3BlbnNzaC1rZXktdjEAAAAACmFlczI1Ni1jYmMAAAAGYmNyeXB0AAAAGAAAABA/mZ4b2Z\n"
+    "uC81itPNd17mpBAAAABAAAAAEAAAAzAAAAC3NzaC1lZDI1NTE5AAAAIDh2/OwyB5VNmDGq\n"
+    "qX28aYR3+hM2jp/w8oJy3fTG25GmAAAAkJUBvNhqpjN/n5HBikBd/Kdim5KjR1DLSE6zAJ\n"
+    "nIL9SQy5wWzqeiXBSGBNWEDPYuT3V/WqlOOk66B3qH5gac281umvt5ZfRJQ0R7krYN2i7h\n"
+    "lyL1DJxrUxwGajkgIQdpWHIC3copOUfyhhTXZ7aYK2IpkKA+kPD1QQuAW+WlCA7KYNTdRR\n"
+    "4uuaJShUOAlrZzkw==\n"
+    "-----END OPENSSH PRIVATE KEY-----\n";
+#endif
+#ifndef WOLFSSH_NO_AES_GCM
+static const char osshEncGcmKey[] =
+    "-----BEGIN OPENSSH PRIVATE KEY-----\n"
+    "b3BlbnNzaC1rZXktdjEAAAAAFmFlczI1Ni1nY21Ab3BlbnNzaC5jb20AAAAGYmNyeXB0AA\n"
+    "AAGAAAABDxifGx+uAbP20CDqyKNXUjAAAABAAAAAEAAAAzAAAAC3NzaC1lZDI1NTE5AAAA\n"
+    "IKxWkRi2PAtcAvFl3R52N+hjhMgtOqb69kgoKHTCjybSAAAAoNXZdc33xyim2gSzVovhwW\n"
+    "ZCho3u9x3s7lSWqNLDDi9eWcEChZ+m3dZb8V00DAuJzskDqkHdr+6282bbeCUP2BmuE42W\n"
+    "mkKMmxP6rwEWT+cKZZFl9wEU1hrMUvDMoVk9hT5XZp6vgF7T86jegGGS0XQUOL5hA6AxA+\n"
+    "bTZfzSVfA1X5F0y0JgDD5Dggpi2shNvqP/mny/BFsOIyUPRphG1gzUWwAV+HJK3q+IdBBN\n"
+    "zLhx\n"
+    "-----END OPENSSH PRIVATE KEY-----\n";
+#endif
+static const char osshEncChachaKey[] =
+    "-----BEGIN OPENSSH PRIVATE KEY-----\n"
+    "b3BlbnNzaC1rZXktdjEAAAAAHWNoYWNoYTIwLXBvbHkxMzA1QG9wZW5zc2guY29tAAAABm\n"
+    "JjcnlwdAAAABgAAAAQil7bP6dJ2K49h5TZ6mRrqAAAAAQAAAABAAAAMwAAAAtzc2gtZWQy\n"
+    "NTUxOQAAACAyZZEhbWqhCy7jFkoWy4EaJoWmRKv52GZkrQwwr/WibQAAAJipUqiuKmkA9j\n"
+    "Ips06C35rgFM3W5S4T9xuWzhhOwdXBI7hpEEmwMHZ/J3ZHj9BSEXyuEJI3UPKM48bkqnnm\n"
+    "ADqrNleKlva6cpef3R2zMpM7JlyBo9sOyreVTfOkS1RO2UNJnBaIe6ENL2fgapsuDJbF1b\n"
+    "BAi6GZlElckPUWxRLAPBRvy3W1CK3xzz1q/Snr/yRBSPXaujJsHif1EDUdADkzRlT6FTRv\n"
+    "Nx8=\n"
+    "-----END OPENSSH PRIVATE KEY-----\n";
+static const char osshPlainKey[] =
+    "-----BEGIN OPENSSH PRIVATE KEY-----\n"
+    "b3BlbnNzaC1rZXktdjEAAAAABG5vbmUAAAAEbm9uZQAAAAAAAAABAAAAMwAAAAtzc2gtZW\n"
+    "QyNTUxOQAAACAe2fduAlkeIaN4ZS4EAMXNBi8N0egN7ocAb3ZLTv2NVAAAAIhTULy7U1C8\n"
+    "uwAAAAtzc2gtZWQyNTUxOQAAACAe2fduAlkeIaN4ZS4EAMXNBi8N0egN7ocAb3ZLTv2NVA\n"
+    "AAAED/cSgWr20pxLesBxYSWl/m4MQ23DJ22hdbAcaLZkGDAR7Z924CWR4ho3hlLgQAxc0G\n"
+    "Lw3R6A3uhwBvdktO/Y1UAAAABXBsYWlu\n"
+    "-----END OPENSSH PRIVATE KEY-----\n";
+
+/* DecryptOpenSshKey() makes an encrypted key one GetOpenSshKey() reads,
+ * zeroing what the shorter key leaves behind. A missing or wrong
+ * passphrase, or a bad GCM tag, is WS_KEY_PASSPHRASE_E; an unsupported
+ * cipher is WS_UNIMPLEMENTED_E before a passphrase is needed. An
+ * unencrypted key comes back unchanged. */
+static int test_DecryptOpenSshKey(void)
+{
+    static const struct {
+        const char* name;
+        const char* pem;
+        const char* pass;
+        int badTag;
+        int expect;
+    } cases[] = {
+    #ifndef WOLFSSH_NO_AES_CTR
+        { "aes256-ctr", osshEncCtrKey, "secret", 0, WS_SUCCESS },
+        { "aes256-ctr, no passphrase", osshEncCtrKey, NULL, 0,
+          WS_KEY_PASSPHRASE_E },
+        { "aes256-ctr, wrong passphrase", osshEncCtrKey, "Secret", 0,
+          WS_KEY_PASSPHRASE_E },
+        { "aes128-ctr", osshEncCtr128Key, "secret", 0, WS_SUCCESS },
+    #endif
+    #ifndef WOLFSSH_NO_AES_CBC
+        { "aes256-cbc", osshEncCbcKey, "secret", 0, WS_SUCCESS },
+        { "aes256-cbc, wrong passphrase", osshEncCbcKey, "Secret", 0,
+          WS_KEY_PASSPHRASE_E },
+    #endif
+    #ifndef WOLFSSH_NO_AES_GCM
+        { "aes256-gcm", osshEncGcmKey, "secret", 0, WS_SUCCESS },
+        { "aes256-gcm, wrong passphrase", osshEncGcmKey, "Secret", 0,
+          WS_KEY_PASSPHRASE_E },
+        { "aes256-gcm, bad tag", osshEncGcmKey, "secret", 1,
+          WS_KEY_PASSPHRASE_E },
+    #endif
+        { "chacha20-poly1305", osshEncChachaKey, NULL, 0,
+          WS_UNIMPLEMENTED_E },
+        { "unencrypted", osshPlainKey, NULL, 0, WS_SUCCESS },
+    };
+    byte blob[512], orig[512];
+    word32 blobSz, origSz, passSz, i, j;
+    int ret, result = 0;
+
+    for (i = 0; i < (word32)(sizeof(cases) / sizeof(cases[0])); i++) {
+        blobSz = sizeof(blob);
+        ret = WS_StripOpenSshPem((const byte*)cases[i].pem,
+                (word32)WSTRLEN(cases[i].pem), blob, &blobSz);
+        if (ret != WS_SUCCESS) {
+            printf("DecryptOpenSshKey: %s: decode ret %d\n",
+                    cases[i].name, ret);
+            result = -1740;
+            continue;
+        }
+        if (cases[i].badTag)
+            blob[blobSz - 1] ^= 0x01; /* the tag ends the key */
+        WMEMCPY(orig, blob, blobSz);
+        origSz = blobSz;
+        passSz = cases[i].pass ? (word32)WSTRLEN(cases[i].pass) : 0;
+
+        ret = DecryptOpenSshKey(blob, &blobSz,
+                (const byte*)cases[i].pass, passSz, NULL);
+        if (ret != cases[i].expect) {
+            printf("DecryptOpenSshKey: %s: ret %d, expected %d\n",
+                    cases[i].name, ret, cases[i].expect);
+            result = -1741;
+            continue;
+        }
+        if (ret != WS_SUCCESS)
+            continue;
+
+        if (cases[i].pem == osshPlainKey) {
+            if (blobSz != origSz || WMEMCMP(blob, orig, blobSz) != 0) {
+                printf("DecryptOpenSshKey: %s: key changed\n",
+                        cases[i].name);
+                result = -1742;
+            }
+            continue;
+        }
+        if (IdentifyOpenSshKey(blob, blobSz, NULL) != ID_ED25519) {
+            printf("DecryptOpenSshKey: %s: key unreadable\n", cases[i].name);
+            result = -1743;
+        }
+        for (j = blobSz; j < origSz; j++) {
+            if (blob[j] != 0) {
+                printf("DecryptOpenSshKey: %s: tail not zeroed\n",
+                        cases[i].name);
+                result = -1744;
+                break;
+            }
+        }
+    }
+
+#ifndef WOLFSSH_NO_AES_CTR
+    /* A key with zero KDF rounds or a key count other than one is a
+     * format error, with a passphrase or without. */
+    for (j = 0; j < 4; j++) {
+        blobSz = sizeof(blob);
+        ret = WS_StripOpenSshPem((const byte*)osshEncCtrKey,
+                (word32)WSTRLEN(osshEncCtrKey), blob, &blobSz);
+        if (ret == WS_SUCCESS) {
+            word32 idx = (word32)sizeof("openssh-key-v1"), len = 0;
+
+            /* Skip the cipher and KDF names to reach the KDF options. */
+            for (i = 0; i < 3; i++) {
+                len = ((word32)blob[idx] << 24)
+                    | ((word32)blob[idx + 1] << 16)
+                    | ((word32)blob[idx + 2] << 8) | blob[idx + 3];
+                if (i < 2)
+                    idx += UINT32_SZ + len;
+            }
+            if (j < 2) {
+                /* The rounds end the KDF options. */
+                WMEMSET(blob + idx + len, 0, UINT32_SZ);
+            }
+            else {
+                idx += UINT32_SZ + len;
+                blob[idx + UINT32_SZ - 1] = 2;
+            }
+            ret = DecryptOpenSshKey(blob, &blobSz,
+                    (j % 2) ? (const byte*)"secret" : NULL,
+                    (j % 2) ? 6 : 0, NULL);
+        }
+        if (ret != WS_KEY_FORMAT_E) {
+            printf("DecryptOpenSshKey: %s, %s passphrase: ret %d\n",
+                    (j < 2) ? "zero rounds" : "two keys",
+                    (j % 2) ? "with" : "no", ret);
+            result = -1745;
+        }
+    }
+
+    /* A byte past the private section, where a tag would end, is a
+     * format error, with a passphrase or without. */
+    for (j = 0; j < 2; j++) {
+        blobSz = sizeof(blob);
+        ret = WS_StripOpenSshPem((const byte*)osshEncCtrKey,
+                (word32)WSTRLEN(osshEncCtrKey), blob, &blobSz);
+        if (ret == WS_SUCCESS && blobSz < sizeof(blob)) {
+            blob[blobSz++] = 0;
+            ret = DecryptOpenSshKey(blob, &blobSz,
+                    j ? (const byte*)"secret" : NULL, j ? 6 : 0, NULL);
+        }
+        if (ret != WS_KEY_FORMAT_E) {
+            printf("DecryptOpenSshKey: trailing byte, %s passphrase: "
+                    "ret %d\n", j ? "with" : "no", ret);
+            result = -1746;
+        }
+    }
+#endif
+
+#ifndef WOLFSSH_NO_AES_GCM
+    /* A byte past the GCM tag is a format error. */
+    blobSz = sizeof(blob);
+    ret = WS_StripOpenSshPem((const byte*)osshEncGcmKey,
+            (word32)WSTRLEN(osshEncGcmKey), blob, &blobSz);
+    if (ret == WS_SUCCESS && blobSz < sizeof(blob)) {
+        blob[blobSz++] = 0;
+        ret = DecryptOpenSshKey(blob, &blobSz,
+                (const byte*)"secret", 6, NULL);
+    }
+    if (ret != WS_KEY_FORMAT_E) {
+        printf("DecryptOpenSshKey: aes256-gcm, byte past tag: ret %d\n",
+                ret);
+        result = -1747;
+    }
+#endif
+
+    return result;
+}
+#endif /* WOLFSSH_TEST_INTERNAL && WOLFSSH_PBKDF_BCRYPT &&
+        * !WOLFSSH_NO_ED25519 */
+
+
+#if defined(WOLFSSH_TEST_INTERNAL) && !defined(WOLFSSH_NO_ED25519)
 /* Build an unencrypted openssh-key-v1 Ed25519 key. The private section
  * is the checkints, the key and an empty comment (131 bytes) followed by
  * tail, so the caller controls the padding. privSz shortens the k||ENC(A)
@@ -6079,11 +6687,11 @@ static int test_DoChannelFailure(void)
     if (ret != WS_INVALID_CHANID) { result = -531; goto done; }
     if (idx != 4) { result = -534; goto done; }
 
-    /* Happy path -> WS_CHANOPEN_FAILED */
+    /* Happy path -> WS_CHANREQ_FAILED */
     idx = 0;
     ret = wolfSSH_TestDoChannelFailure(ssh, (byte*)payOk,
                                        (word32)sizeof(payOk), &idx);
-    if (ret != WS_CHANOPEN_FAILED) { result = -532; goto done; }
+    if (ret != WS_CHANREQ_FAILED) { result = -532; goto done; }
     if (idx != 4) { result = -535; goto done; }
 
 done:
@@ -31338,6 +31946,18 @@ int wolfSSH_UnitTest(int argc, char** argv)
     printf("Errors: %s\n", (unitResult == 0 ? "SUCCESS" : "FAILED"));
     testResult = testResult || unitResult;
 
+#ifdef WOLFSSH_PBKDF_BCRYPT
+#ifdef WOLFSSH_TEST_INTERNAL
+    unitResult = test_Blowfish();
+    printf("Blowfish: %s\n", (unitResult == 0 ? "SUCCESS" : "FAILED"));
+    testResult = testResult || unitResult;
+#endif
+
+    unitResult = test_pbkdf_bcrypt();
+    printf("pbkdf-bcrypt: %s\n", (unitResult == 0 ? "SUCCESS" : "FAILED"));
+    testResult = testResult || unitResult;
+#endif
+
     unitResult = test_KDF();
     printf("KDF: %s\n", (unitResult == 0 ? "SUCCESS" : "FAILED"));
     testResult = testResult || unitResult;
@@ -32789,6 +33409,19 @@ int wolfSSH_UnitTest(int argc, char** argv)
 #ifdef WOLFSSH_TEST_INTERNAL
     unitResult = test_IdentifyOpenSshKeyUnknownName();
     printf("IdentifyOpenSshKeyUnknownName: %s\n",
+            (unitResult == 0 ? "SUCCESS" : "FAILED"));
+    testResult = testResult || unitResult;
+#endif
+#if defined(WOLFSSH_TEST_INTERNAL) && !defined(WOLFSSH_NO_AES_CTR)
+    unitResult = test_OpenSshKeyKdfHeader();
+    printf("OpenSshKeyKdfHeader: %s\n",
+            (unitResult == 0 ? "SUCCESS" : "FAILED"));
+    testResult = testResult || unitResult;
+#endif
+#if defined(WOLFSSH_TEST_INTERNAL) && defined(WOLFSSH_PBKDF_BCRYPT) && \
+    !defined(WOLFSSH_NO_ED25519)
+    unitResult = test_DecryptOpenSshKey();
+    printf("DecryptOpenSshKey: %s\n",
             (unitResult == 0 ? "SUCCESS" : "FAILED"));
     testResult = testResult || unitResult;
 #endif

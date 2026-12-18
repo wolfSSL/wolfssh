@@ -1520,7 +1520,109 @@ int ClientSetTpm(WOLFSSH* ssh)
 #endif /* WOLFSSH_TPM */
 
 
-/* Reads the private key to use from file name privKeyName.
+#if defined(WOLFSSH_TERM) && !defined(WOLFSSH_TPM) && \
+    !defined(NO_FILESYSTEM) && !defined(WOLFSSH_USER_FILESYSTEM)
+/* Nonzero when stdin is a terminal, so a passphrase must not be read
+ * from it with echo on. */
+static int ClientStdinIsTerm(void)
+{
+#if !defined(USE_WINDOWS_API) && !defined(MICROCHIP_PIC32)
+    return isatty(STDIN_FILENO);
+#else
+    DWORD mode;
+
+    return GetConsoleMode(GetStdHandle(STD_INPUT_HANDLE), &mode) != 0;
+#endif
+}
+
+/* Prompts for the passphrase of key privKeyName and reads one line of it
+ * into pass, without its end of line. On a terminal echo is off first,
+ * and if it can't be turned off nothing is read. Returns 0, 1 for a line
+ * too long for pass (read to its end and dropped), or -1 for none. */
+static int ClientGetPassphrase(const char* privKeyName,
+        char* pass, int passSz)
+{
+    char rest[64];
+    char* c;
+    int isTerm, ret = 0;
+
+    isTerm = ClientStdinIsTerm();
+    if (isTerm && ClientSetEcho(0) != 0) {
+        fprintf(stderr, "Can't hide the passphrase, not reading it.\n");
+        return -1;
+    }
+    printf("Enter passphrase for key '%s': ", privKeyName);
+    WFFLUSH(stdout);
+
+    if (WFGETS(pass, passSz, stdin) == NULL) {
+        ret = -1;
+    }
+    else if ((c = strpbrk(pass, "\r\n")) != NULL) {
+        *c = '\0';
+    }
+    else if ((int)strlen(pass) == passSz - 1) {
+        /* The line filled pass. It fits if its end comes next. */
+        if (WFGETS(rest, sizeof(rest), stdin) != NULL
+                && strpbrk(rest, "\r\n") != rest) {
+            ret = 1;
+            while (strchr(rest, '\n') == NULL) {
+                if (WFGETS(rest, sizeof(rest), stdin) == NULL)
+                    break;
+            }
+        }
+        wc_ForceZero(rest, sizeof(rest));
+    }
+
+    if (isTerm)
+        ClientSetEcho(1); /* reports its own failure */
+    printf("\n");
+    WFFLUSH(stdout);
+
+    if (ret < 0)
+        fprintf(stderr, "Getting passphrase failed.\n");
+    else if (ret > 0)
+        fprintf(stderr, "Passphrase is longer than %d characters.\n",
+                passSz - 1);
+    if (ret != 0)
+        wc_ForceZero(pass, passSz);
+
+    return ret;
+}
+
+/* Prompts for the passphrase of the encrypted private key in file
+ * privKeyName and reads it, giving up after three wrong ones. The
+ * passphrase may be as long as OpenSSH's, 1023 characters. */
+static int ClientReadEncryptedKey(const char* privKeyName, void* heap)
+{
+    char pass[1024];
+    int tries, got;
+    int ret = WS_KEY_PASSPHRASE_E;
+
+    for (tries = 0; tries < 3 && ret == WS_KEY_PASSPHRASE_E; tries++) {
+        if (tries > 0)
+            fprintf(stderr, "Bad passphrase, try again.\n");
+        got = ClientGetPassphrase(privKeyName, pass, (int)sizeof(pass));
+        if (got < 0)
+            break;
+        if (got > 0)
+            continue;
+
+        userPrivateKey = NULL;
+        userPrivateKeySz = sizeof(userPrivateKeyBuf);
+        ret = wolfSSH_ReadKey_file_ex(privKeyName,
+                (byte**)&userPrivateKey, &userPrivateKeySz,
+                (const byte**)&userPrivateKeyType, &userPrivateKeyTypeSz,
+                &isPrivate, (const byte*)pass, (word32)strlen(pass), heap);
+        wc_ForceZero(pass, sizeof(pass));
+    }
+
+    return ret;
+}
+#endif
+
+
+/* Reads the private key to use from file name privKeyName. An encrypted
+ * key's passphrase is prompted for.
  * returns 0 on success */
 int ClientSetPrivateKey(const char* privKeyName, int userEcc,
     void* heap, const char* tpmKeyAuth)
@@ -1594,6 +1696,10 @@ int ClientSetPrivateKey(const char* privKeyName, int userEcc,
                 (byte**)&userPrivateKey, &userPrivateKeySz,
                 (const byte**)&userPrivateKeyType, &userPrivateKeyTypeSz,
                 &isPrivate, heap);
+        #ifdef WOLFSSH_TERM
+        if (ret == WS_KEY_PASSPHRASE_E)
+            ret = ClientReadEncryptedKey(privKeyName, heap);
+        #endif
     #else
         printf("file system not compiled in!\n");
         ret = NOT_COMPILED_IN;

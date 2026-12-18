@@ -27,6 +27,7 @@ EXTRA_DIST+= \
             keys/fred-cert.der keys/fred-cert.pem \
             keys/server-key.pem keys/fred-key.der keys/fred-key.pem \
             keys/id_ecdsa keys/id_ecdsa.pub keys/id_rsa keys/id_rsa.pub \
+            keys/id_ecdsa_enc \
             keys/renewcerts.sh keys/renewcerts.cnf \
             keys/gen-nameconstraints.sh \
             keys/nc-root.der keys/nc-ca-a.der keys/nc-ca-b.der \
