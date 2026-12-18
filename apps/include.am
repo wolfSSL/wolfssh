@@ -8,3 +8,10 @@ include apps/wolfsshd/include.am
 noinst_PROGRAMS += apps/wolfssh-options
 apps_wolfssh_options_SOURCES      = apps/wolfssh-options.c
 apps_wolfssh_options_DEPENDENCIES = src/libwolfssh.la
+
+if BUILD_KEYGEN
+noinst_PROGRAMS += apps/wolfssh-keygen
+apps_wolfssh_keygen_SOURCES      = apps/wolfssh-keygen.c
+apps_wolfssh_keygen_LDADD        = src/libwolfssh.la
+apps_wolfssh_keygen_DEPENDENCIES = src/libwolfssh.la
+endif

@@ -1207,26 +1207,33 @@ static int test_MlDsaCompositeKeyGen(void)
         word32 level;
         word32 tradType;
         const char* name;
+        const char* typeName;
     } params[] = {
     #ifndef WOLFSSH_NO_MLDSA44_ED25519
-        { WOLFSSH_MLDSAKEY_44, WOLFSSH_COMPOSITE_TRAD_ED25519, "44+Ed25519" },
+        { WOLFSSH_MLDSAKEY_44, WOLFSSH_COMPOSITE_TRAD_ED25519, "44+Ed25519",
+          "ssh-mldsa44-ed25519" },
     #endif
     #ifndef WOLFSSH_NO_MLDSA44_ES256
-        { WOLFSSH_MLDSAKEY_44, WOLFSSH_COMPOSITE_TRAD_ECDSA, "44+ES256" },
+        { WOLFSSH_MLDSAKEY_44, WOLFSSH_COMPOSITE_TRAD_ECDSA, "44+ES256",
+          "ssh-mldsa44-es256@wolfssl.com" },
     #endif
     #ifndef WOLFSSH_NO_MLDSA65_ED25519
-        { WOLFSSH_MLDSAKEY_65, WOLFSSH_COMPOSITE_TRAD_ED25519, "65+Ed25519" },
+        { WOLFSSH_MLDSAKEY_65, WOLFSSH_COMPOSITE_TRAD_ED25519, "65+Ed25519",
+          "ssh-mldsa65-ed25519@wolfssl.com" },
     #endif
     #ifndef WOLFSSH_NO_MLDSA65_ES256
-        { WOLFSSH_MLDSAKEY_65, WOLFSSH_COMPOSITE_TRAD_ECDSA, "65+ES256" },
+        { WOLFSSH_MLDSAKEY_65, WOLFSSH_COMPOSITE_TRAD_ECDSA, "65+ES256",
+          "ssh-mldsa65-es256@wolfssl.com" },
     #endif
     #ifndef WOLFSSH_NO_MLDSA87_ED448
-        { WOLFSSH_MLDSAKEY_87, WOLFSSH_COMPOSITE_TRAD_ED448, "87+Ed448" },
+        { WOLFSSH_MLDSAKEY_87, WOLFSSH_COMPOSITE_TRAD_ED448, "87+Ed448",
+          "ssh-mldsa87-ed448@wolfssl.com" },
     #endif
     #ifndef WOLFSSH_NO_MLDSA87_ES384
-        { WOLFSSH_MLDSAKEY_87, WOLFSSH_COMPOSITE_TRAD_ECDSA, "87+ES384" },
+        { WOLFSSH_MLDSAKEY_87, WOLFSSH_COMPOSITE_TRAD_ECDSA, "87+ES384",
+          "ssh-mldsa87-es384@wolfssl.com" },
     #endif
-        { 0, 0, NULL }
+        { 0, 0, NULL, NULL }
     };
     const word32 bufSz = 8192;
     word32 i;
@@ -1279,6 +1286,27 @@ static int test_MlDsaCompositeKeyGen(void)
             printf("MlDsaCompositeKeyGen: round-trip parse failed for %s\n",
                    params[i].name);
             result = -123;
+        }
+
+        /* The key carries the algorithm's wire name. */
+        if (result == 0) {
+            byte* der = NULL;
+            word32 derSz = 0;
+            const byte* type = NULL;
+            word32 typeSz = 0;
+
+            if (wolfSSH_ReadKey_buffer(buf, (word32)sz,
+                        WOLFSSH_FORMAT_OPENSSH, &der, &derSz,
+                        &type, &typeSz, NULL) != WS_SUCCESS
+                    || type == NULL
+                    || typeSz != (word32)WSTRLEN(params[i].typeName)
+                    || WMEMCMP(type, params[i].typeName, typeSz) != 0) {
+                printf("MlDsaCompositeKeyGen: %s key not named %s\n",
+                       params[i].name, params[i].typeName);
+                result = -134;
+            }
+            if (der != NULL)
+                WFREE(der, NULL, DYNTYPE_PRIVKEY);
         }
 
         wolfSSH_CTX_free(ctx);
@@ -1524,6 +1552,29 @@ static int test_OpenSshFormatNonCompositeRejected(void)
     return result;
 }
 #endif /* !WOLFSSH_NO_ECDSA_SHA2_NISTP256 */
+
+
+#if defined(WOLFSSH_TEST_INTERNAL) && !defined(WOLFSSH_NO_MLDSA44_ED25519)
+/* ML-DSA-44/Ed25519 has two names, each its own ID. */
+static int test_MlDsa44Ed25519Names(void)
+{
+    static const char ietf[] = "ssh-mldsa44-ed25519";
+    static const char ossh[] = "ssh-mldsa44-ed25519@openssh.com";
+    int result = 0;
+
+    if (NameToId(ietf, (word32)WSTRLEN(ietf)) != ID_MLDSA44_ED25519)
+        result = -1750;
+    else if (NameToId(ossh, (word32)WSTRLEN(ossh))
+            != ID_MLDSA44_ED25519_OPENSSH)
+        result = -1751;
+    else if (WSTRCMP(IdToName(ID_MLDSA44_ED25519), ietf) != 0)
+        result = -1752;
+    else if (WSTRCMP(IdToName(ID_MLDSA44_ED25519_OPENSSH), ossh) != 0)
+        result = -1753;
+
+    return result;
+}
+#endif
 
 
 #ifdef WOLFSSH_TEST_INTERNAL
@@ -18675,15 +18726,18 @@ done:
  * signature component, 2 = flip a byte in the ML-DSA signature component,
  * 3 = claim a composite signature length shorter than the ML-DSA half
  * alone, 4 = claim a composite signature length far longer than what was
- * produced. All tamper modes must be rejected by verification. */
+ * produced, 5 = no tampering, but blobTypeName names another key type.
+ * All tamper modes must be rejected by verification. The public key blob
+ * is named blobTypeName and the request keyTypeName. */
 #ifndef WOLFSSH_NO_MLDSA_COMPOSITES
-static int test_DoUserAuthRequestMlDsaComposite_Params(const char* keyTypeName,
-        byte keyId, int tamperSig)
+static int test_DoUserAuthRequestMlDsaComposite_Names(const char* keyTypeName,
+        const char* blobTypeName, byte keyId, int tamperSig)
 {
     static const char username[]    = "wolfssh";
     static const char serviceName[] = "ssh-connection";
     static const char authName[]    = "publickey";
     const word32 keyTypeNameSz = (word32)(WSTRLEN(keyTypeName));
+    const word32 blobTypeNameSz = (word32)(WSTRLEN(blobTypeName));
     const word32 usernameSz    = (word32)(sizeof(username) - 1);
     const word32 serviceNameSz = (word32)(sizeof(serviceName) - 1);
     const word32 authNameSz    = (word32)(sizeof(authName) - 1);
@@ -18821,14 +18875,15 @@ static int test_DoUserAuthRequestMlDsaComposite_Params(const char* keyTypeName,
 #endif
     }
 
-    pubKeyBlobSz = UINT32_SZ * 2 + keyTypeNameSz + params.mldsaPubSz +
+    pubKeyBlobSz = UINT32_SZ * 2 + blobTypeNameSz + params.mldsaPubSz +
             params.tradPubSz;
     pubKeyBlob = (byte*)WMALLOC(pubKeyBlobSz, NULL, 0);
     if (pubKeyBlob == NULL) { result = -722; goto done; }
 
     off = 0;
-    MlDsaTest_PutLen(pubKeyBlob + off, keyTypeNameSz); off += UINT32_SZ;
-    WMEMCPY(pubKeyBlob + off, keyTypeName, keyTypeNameSz); off += keyTypeNameSz;
+    MlDsaTest_PutLen(pubKeyBlob + off, blobTypeNameSz); off += UINT32_SZ;
+    WMEMCPY(pubKeyBlob + off, blobTypeName, blobTypeNameSz);
+    off += blobTypeNameSz;
     MlDsaTest_PutLen(pubKeyBlob + off,
         params.mldsaPubSz + params.tradPubSz); off += UINT32_SZ;
     WMEMCPY(pubKeyBlob + off, pubRaw,
@@ -19019,14 +19074,15 @@ static int test_DoUserAuthRequestMlDsaComposite_Params(const char* keyTypeName,
         pubKeyBlobSz);
     if (tamperSig) {
         if (ret == WS_SUCCESS) {
-            printf("DoUserAuthRequestMlDsaComposite (%s) tampered sig "
-                   "incorrectly verified as valid\n", keyTypeName);
+            printf("DoUserAuthRequestMlDsaComposite (%s, blob %s) tampered "
+                   "sig incorrectly verified as valid\n", keyTypeName,
+                   blobTypeName);
             result = -738;
         }
     }
     else if (ret != WS_SUCCESS) {
-        printf("DoUserAuthRequestMlDsaComposite (%s) failed: ret=%d\n",
-            keyTypeName, ret);
+        printf("DoUserAuthRequestMlDsaComposite (%s, blob %s) failed: "
+            "ret=%d\n", keyTypeName, blobTypeName, ret);
         result = -736;
     }
 
@@ -19055,6 +19111,13 @@ done:
     if (ssh != NULL) wolfSSH_free(ssh);
     if (ctx != NULL) wolfSSH_CTX_free(ctx);
     return result;
+}
+
+static int test_DoUserAuthRequestMlDsaComposite_Params(const char* keyTypeName,
+        byte keyId, int tamperSig)
+{
+    return test_DoUserAuthRequestMlDsaComposite_Names(keyTypeName,
+            keyTypeName, keyId, tamperSig);
 }
 
 /* Exercise SignHMlDsaComposite() buffer limits. */
@@ -19143,8 +19206,11 @@ static int test_SignHMlDsaComposite(void)
     if (ret != 0) return ret;
 #endif
 #ifndef WOLFSSH_NO_MLDSA44_ED25519
-    ret = test_SignHMlDsaComposite_Params("ssh-mldsa44-ed25519@openssh.com",
+    ret = test_SignHMlDsaComposite_Params("ssh-mldsa44-ed25519",
         ID_MLDSA44_ED25519);
+    if (ret != 0) return ret;
+    ret = test_SignHMlDsaComposite_Params("ssh-mldsa44-ed25519@openssh.com",
+        ID_MLDSA44_ED25519_OPENSSH);
     if (ret != 0) return ret;
 #endif
 #ifndef WOLFSSH_NO_MLDSA65_ED25519
@@ -19162,11 +19228,11 @@ static int test_SignHMlDsaComposite(void)
 
 #ifndef WOLFSSH_NO_MLDSA44_ED25519
 /* Reset a WS_KeySignature to a clean slate before (re)using it as an
- * ID_MLDSA44_ED25519 decode target. */
+ * ID_MLDSA44_ED25519_OPENSSH decode target. */
 static void MlDsaTest_ResetKeySig(WS_KeySignature* keySig)
 {
     WMEMSET(keySig, 0, sizeof(*keySig));
-    keySig->keyId = ID_MLDSA44_ED25519;
+    keySig->keyId = ID_MLDSA44_ED25519_OPENSSH;
     keySig->heap = NULL;
 }
 #endif
@@ -19220,7 +19286,7 @@ static int test_PrepareUserAuthRequestMlDsaComposite_OpenSshEnvelope(void)
     if (wc_InitRng(&rng) != 0) { result = -952; goto done; }
     rngInit = 1;
 
-    ret = WS_GetCompositeParams(ID_MLDSA44_ED25519, &params);
+    ret = WS_GetCompositeParams(ID_MLDSA44_ED25519_OPENSSH, &params);
     if (ret != WS_SUCCESS) { result = -953; goto done; }
 
     /* Generate real seed-based keys, per the composite draft's
@@ -19364,6 +19430,22 @@ static int test_PrepareUserAuthRequestMlDsaComposite_OpenSshEnvelope(void)
         result = -970;
     }
     wolfSSH_KEY_clean(&keySig);
+
+    /* Requested under the draft name, the @openssh.com-named key still
+     * loads, and the request keeps the name it asked for. */
+    {
+        word32 payloadSz = 0;
+        MlDsaTest_ResetKeySig(&keySig);
+        keySig.keyId = ID_MLDSA44_ED25519;
+        ret = wolfSSH_TestPrepareUserAuthRequestMlDsaComposite(ssh, &payloadSz,
+                &authData, &keySig);
+        if (ret != WS_SUCCESS || keySig.keyId != ID_MLDSA44_ED25519) {
+            printf("PrepareUserAuthRequestMlDsaComposite: draft name "
+                   "request failed: ret=%d keyId=%u\n", ret, keySig.keyId);
+            result = -973;
+        }
+        wolfSSH_KEY_clean(&keySig);
+    }
 
     /* Negative test: shrinking compositePubSz by 1 in the private section's copy */
     MlDsaTest_PutLen(file + compPubOff2, compositePubSz - 1);
@@ -19651,8 +19733,14 @@ static int test_BuildUserAuthRequestMlDsaComposite(void)
 #endif
 #ifndef WOLFSSH_NO_MLDSA44_ED25519
     ret = test_BuildUserAuthRequestMlDsaComposite_Params(
-            "ssh-mldsa44-ed25519@openssh.com", WOLFSSH_MLDSAKEY_44,
+            "ssh-mldsa44-ed25519", WOLFSSH_MLDSAKEY_44,
             WOLFSSH_COMPOSITE_TRAD_ED25519, ID_MLDSA44_ED25519);
+    if (ret != 0) return ret;
+    /* A key generated under the registered name, requested under the
+     * @openssh.com one. */
+    ret = test_BuildUserAuthRequestMlDsaComposite_Params(
+            "ssh-mldsa44-ed25519@openssh.com", WOLFSSH_MLDSAKEY_44,
+            WOLFSSH_COMPOSITE_TRAD_ED25519, ID_MLDSA44_ED25519_OPENSSH);
     if (ret != 0) return ret;
 #endif
 #ifndef WOLFSSH_NO_MLDSA65_ED25519
@@ -19729,19 +19817,42 @@ static int test_DoUserAuthRequestMlDsaComposite(void)
 #endif
 #ifndef WOLFSSH_NO_MLDSA44_ED25519
     ret = test_DoUserAuthRequestMlDsaComposite_Params(
-        "ssh-mldsa44-ed25519@openssh.com", ID_MLDSA44_ED25519, 0);
+        "ssh-mldsa44-ed25519@openssh.com", ID_MLDSA44_ED25519_OPENSSH, 0);
     if (ret != 0) return ret;
     ret = test_DoUserAuthRequestMlDsaComposite_Params(
-        "ssh-mldsa44-ed25519@openssh.com", ID_MLDSA44_ED25519, 1);
+        "ssh-mldsa44-ed25519@openssh.com", ID_MLDSA44_ED25519_OPENSSH, 1);
     if (ret != 0) return ret;
     ret = test_DoUserAuthRequestMlDsaComposite_Params(
-        "ssh-mldsa44-ed25519@openssh.com", ID_MLDSA44_ED25519, 2);
+        "ssh-mldsa44-ed25519@openssh.com", ID_MLDSA44_ED25519_OPENSSH, 2);
     if (ret != 0) return ret;
     ret = test_DoUserAuthRequestMlDsaComposite_Params(
-        "ssh-mldsa44-ed25519@openssh.com", ID_MLDSA44_ED25519, 3);
+        "ssh-mldsa44-ed25519@openssh.com", ID_MLDSA44_ED25519_OPENSSH, 3);
     if (ret != 0) return ret;
     ret = test_DoUserAuthRequestMlDsaComposite_Params(
-        "ssh-mldsa44-ed25519@openssh.com", ID_MLDSA44_ED25519, 4);
+        "ssh-mldsa44-ed25519@openssh.com", ID_MLDSA44_ED25519_OPENSSH, 4);
+    if (ret != 0) return ret;
+    {
+        int tamper;
+
+        for (tamper = 0; tamper <= 4; tamper++) {
+            ret = test_DoUserAuthRequestMlDsaComposite_Params(
+                "ssh-mldsa44-ed25519", ID_MLDSA44_ED25519, tamper);
+            if (ret != 0) return ret;
+        }
+    }
+    /* A blob may name the key by its other name, in either direction; one
+     * naming another key type doesn't. */
+    ret = test_DoUserAuthRequestMlDsaComposite_Names(
+        "ssh-mldsa44-ed25519@openssh.com", "ssh-mldsa44-ed25519",
+        ID_MLDSA44_ED25519_OPENSSH, 0);
+    if (ret != 0) return ret;
+    ret = test_DoUserAuthRequestMlDsaComposite_Names(
+        "ssh-mldsa44-ed25519", "ssh-mldsa44-ed25519@openssh.com",
+        ID_MLDSA44_ED25519, 0);
+    if (ret != 0) return ret;
+    ret = test_DoUserAuthRequestMlDsaComposite_Names(
+        "ssh-mldsa44-ed25519@openssh.com", "ssh-mldsa44-es256@wolfssl.com",
+        ID_MLDSA44_ED25519_OPENSSH, 5);
     if (ret != 0) return ret;
 #endif
 #ifndef WOLFSSH_NO_MLDSA65_ED25519
@@ -32783,6 +32894,12 @@ int wolfSSH_UnitTest(int argc, char** argv)
 #ifndef WOLFSSH_NO_ECDSA_SHA2_NISTP256
     unitResult = test_OpenSshFormatNonCompositeRejected();
     printf("OpenSshFormatNonCompositeRejected: %s\n",
+            (unitResult == 0 ? "SUCCESS" : "FAILED"));
+    testResult = testResult || unitResult;
+#endif
+#if defined(WOLFSSH_TEST_INTERNAL) && !defined(WOLFSSH_NO_MLDSA44_ED25519)
+    unitResult = test_MlDsa44Ed25519Names();
+    printf("MlDsa44Ed25519Names: %s\n",
             (unitResult == 0 ? "SUCCESS" : "FAILED"));
     testResult = testResult || unitResult;
 #endif

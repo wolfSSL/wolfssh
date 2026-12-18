@@ -1229,6 +1229,7 @@ static const char cannedKeyAlgoNames[] =
     "ssh-mldsa65-es256@wolfssl.com,"
 #endif
 #ifndef WOLFSSH_NO_MLDSA44_ED25519
+    "ssh-mldsa44-ed25519,"
     "ssh-mldsa44-ed25519@openssh.com,"
 #endif
 #ifndef WOLFSSH_NO_MLDSA44_ES256
@@ -1337,6 +1338,7 @@ static const char cannedKeyAlgoNamesHostKey[] =
     "ssh-mldsa65-es256@wolfssl.com,"
 #endif
 #ifndef WOLFSSH_NO_MLDSA44_ED25519
+    "ssh-mldsa44-ed25519,"
     "ssh-mldsa44-ed25519@openssh.com,"
 #endif
 #ifndef WOLFSSH_NO_MLDSA44_ES256
@@ -2746,6 +2748,18 @@ static int IsCertKeyId(byte id)
 #endif /* WOLFSSH_CERTS */
 
 
+/* The key type behind a public key algorithm ID, for the one key type
+ * known by two names. Otherwise id. */
+static INLINE byte KeyAlgoBaseId(byte id)
+{
+#ifndef WOLFSSH_NO_MLDSA44_ED25519
+    if (id == ID_MLDSA44_ED25519_OPENSSH)
+        return ID_MLDSA44_ED25519;
+#endif
+    return id;
+}
+
+
 WOLFSSH_LOCAL void RefreshPublicKeyAlgo(WOLFSSH_CTX* ctx)
 {
     WOLFSSH_PVT_KEY* key;
@@ -2804,6 +2818,20 @@ WOLFSSH_LOCAL void RefreshPublicKeyAlgo(WOLFSSH_CTX* ctx)
             #endif /* WOLFSSH_NO_SSH_RSA_SHA1 */
         #endif /* WOLFSSH_NO_SHA1_SOFT_DISABLE */
         }
+    #ifndef WOLFSSH_NO_MLDSA44_ED25519
+        else if (KeyAlgoBaseId(key->publicKeyFmt) == ID_MLDSA44_ED25519) {
+            if (publicKeyAlgoCount < WOLFSSH_MAX_PUB_KEY_ALGO) {
+                *publicKeyAlgo = ID_MLDSA44_ED25519;
+                publicKeyAlgo++;
+                publicKeyAlgoCount++;
+            }
+            if (publicKeyAlgoCount < WOLFSSH_MAX_PUB_KEY_ALGO) {
+                *publicKeyAlgo = ID_MLDSA44_ED25519_OPENSSH;
+                publicKeyAlgo++;
+                publicKeyAlgoCount++;
+            }
+        }
+    #endif
         else {
             if (publicKeyAlgoCount < WOLFSSH_MAX_PUB_KEY_ALGO) {
                 *publicKeyAlgo = key->publicKeyFmt;
@@ -3227,12 +3255,14 @@ static int SetHostPrivateKey(WOLFSSH_CTX* ctx,
     word32 mldsaPubSz = 0;
 #endif
 
-     /* Look for the specified keyId. Add it if not present,
-     * replace it if present. Call UpdateHostCertificate().
+     /* Look for the specified keyId, under either name of its key type.
+     * Add it if not present, replace it if present. Call
+     * UpdateHostCertificate().
      */
 
     while (destIdx < ctx->privateKeyCount
-            && ctx->privateKey[destIdx].publicKeyFmt != keyId) {
+            && KeyAlgoBaseId(ctx->privateKey[destIdx].publicKeyFmt)
+                != KeyAlgoBaseId(keyId)) {
         destIdx++;
     }
 
@@ -3277,7 +3307,7 @@ static int SetHostPrivateKey(WOLFSSH_CTX* ctx,
     else {
         WOLFSSH_PVT_KEY* pvtKey = ctx->privateKey + destIdx;
 
-        if (pvtKey->publicKeyFmt == keyId) {
+        if (destIdx < ctx->privateKeyCount) {
             if (pvtKey->key != NULL) {
                 WS_FORCEZERO(pvtKey->key, pvtKey->keySz);
                 WFREE(pvtKey->key, ctx->heap, dynamicType);
@@ -3287,8 +3317,9 @@ static int SetHostPrivateKey(WOLFSSH_CTX* ctx,
         }
         else {
             ctx->privateKeyCount++;
-            pvtKey->publicKeyFmt = keyId;
         }
+        /* The slot takes the new key's name. */
+        pvtKey->publicKeyFmt = keyId;
 
         pvtKey->key = der;
         pvtKey->keySz = derSz;
@@ -4185,7 +4216,10 @@ static const NameIdPair NameIdMap[] = {
     { ID_MLDSA87_ES384, TYPE_KEY, "ssh-mldsa87-es384@wolfssl.com" },
 #endif
 #ifndef WOLFSSH_NO_MLDSA44_ED25519
-    { ID_MLDSA44_ED25519, TYPE_KEY, "ssh-mldsa44-ed25519@openssh.com" },
+    /* draft-ietf-sshm-composite-sigs names the key ssh-mldsa44-ed25519;
+     * OpenSSH deployed it as the @openssh.com name. Accept both. */
+    { ID_MLDSA44_ED25519, TYPE_KEY, "ssh-mldsa44-ed25519" },
+    { ID_MLDSA44_ED25519_OPENSSH, TYPE_KEY, "ssh-mldsa44-ed25519@openssh.com" },
 #endif
 #ifndef WOLFSSH_NO_MLDSA65_ED25519
     { ID_MLDSA65_ED25519, TYPE_KEY, "ssh-mldsa65-ed25519@wolfssl.com" },
@@ -6459,6 +6493,7 @@ static const byte  cannedKeyAlgoClient[] = {
 #endif
 #ifndef WOLFSSH_NO_MLDSA44_ED25519
     ID_MLDSA44_ED25519,
+    ID_MLDSA44_ED25519_OPENSSH,
 #endif
 #ifndef WOLFSSH_NO_MLDSA44_ES256
     ID_MLDSA44_ES256,
@@ -7041,10 +7076,10 @@ static int IsKexMatchError(int ret)
  * exceed cannedKeyAlgoNamesHostKey's entry count; GetNameListRaw()
  * bounds-checks against this and returns WS_BUFFER_E if it's ever
  * exceeded, so growing the canned list past it fails safely. */
-#if WOLFSSH_MAX_PUB_KEY_ALGO > 32
+#if WOLFSSH_MAX_PUB_KEY_ALGO > 40
     #define WOLFSSH_KEXINIT_ID_LIST_MAX WOLFSSH_MAX_PUB_KEY_ALGO
 #else
-    #define WOLFSSH_KEXINIT_ID_LIST_MAX 32
+    #define WOLFSSH_KEXINIT_ID_LIST_MAX 40
 #endif
 
 #ifndef NO_WOLFSSH_SERVER
@@ -8543,6 +8578,7 @@ static int ParsePubKey(WOLFSSH *ssh,
         case ID_MLDSA65_ES256:
         case ID_MLDSA87_ES384:
         case ID_MLDSA44_ED25519:
+        case ID_MLDSA44_ED25519_OPENSSH:
         case ID_MLDSA65_ED25519:
         case ID_MLDSA87_ED448:
             sigKeyBlock_ptr->useMlDsaComposite = 1;
@@ -17964,6 +18000,7 @@ static int SendKexGetSigningKey(WOLFSSH* ssh,
         case ID_MLDSA65_ES256:
         case ID_MLDSA87_ES384:
         case ID_MLDSA44_ED25519:
+        case ID_MLDSA44_ED25519_OPENSSH:
         case ID_MLDSA65_ED25519:
         case ID_MLDSA87_ED448:
         {
@@ -18000,7 +18037,8 @@ static int SendKexGetSigningKey(WOLFSSH* ssh,
                                 ssh->ctx->privateKey[keyIdx].key,
                                 ssh->ctx->privateKey[keyIdx].keySz, &idx);
                         if (ret == WS_SUCCESS &&
-                                keySig->keyId != sigKeyBlock_ptr->pubKeyId) {
+                                KeyAlgoBaseId(keySig->keyId) !=
+                                KeyAlgoBaseId(sigKeyBlock_ptr->pubKeyId)) {
                             wolfSSH_KEY_clean(keySig);
                             ret = WS_KEY_FORMAT_E;
                         }
@@ -19928,6 +19966,7 @@ static int SignH(WOLFSSH* ssh, byte* sig, word32* sigSz,
         case ID_MLDSA65_ES256:
         case ID_MLDSA87_ES384:
         case ID_MLDSA44_ED25519:
+        case ID_MLDSA44_ED25519_OPENSSH:
         case ID_MLDSA65_ED25519:
         case ID_MLDSA87_ED448:
             ret = SignHMlDsaComposite(ssh, sig, sigSz, sigKey);
@@ -20119,8 +20158,8 @@ int SendKexDhReply(WOLFSSH* ssh)
         hashId = (enum wc_HashType)ssh->handshake->kexHashId;
 
         for (keyIdx = 0; keyIdx < ssh->ctx->privateKeyCount; keyIdx++) {
-            if (ssh->ctx->privateKey[keyIdx].publicKeyFmt
-                    == sigKeyBlock_ptr->pubKeyFmtId) {
+            if (KeyAlgoBaseId(ssh->ctx->privateKey[keyIdx].publicKeyFmt)
+                    == KeyAlgoBaseId(sigKeyBlock_ptr->pubKeyFmtId)) {
                 break;
             }
         }
@@ -20417,6 +20456,7 @@ int SendKexDhReply(WOLFSSH* ssh)
             case ID_MLDSA65_ES256:
             case ID_MLDSA87_ES384:
             case ID_MLDSA44_ED25519:
+            case ID_MLDSA44_ED25519_OPENSSH:
             case ID_MLDSA65_ED25519:
             case ID_MLDSA87_ED448:
             {
@@ -23814,6 +23854,7 @@ static int PrepareUserAuthRequestPublicKey(WOLFSSH* ssh, word32* payloadSz,
             case ID_MLDSA65_ES256:
             case ID_MLDSA87_ES384:
             case ID_MLDSA44_ED25519:
+            case ID_MLDSA44_ED25519_OPENSSH:
             case ID_MLDSA65_ED25519:
             case ID_MLDSA87_ED448:
                 ret = PrepareUserAuthRequestMlDsaComposite(ssh,
@@ -24000,6 +24041,7 @@ static int BuildUserAuthRequestPublicKey(WOLFSSH* ssh,
                 case ID_MLDSA65_ES256:
                 case ID_MLDSA87_ES384:
                 case ID_MLDSA44_ED25519:
+                case ID_MLDSA44_ED25519_OPENSSH:
                 case ID_MLDSA65_ED25519:
                 case ID_MLDSA87_ED448:
                     c32toa(pk->publicKeyTypeSz, output + begin);
@@ -26388,6 +26430,7 @@ int WS_GetCompositeParams(byte keyId, CompositeParams* params)
 #endif
 #ifndef WOLFSSH_NO_MLDSA44_ED25519
         case ID_MLDSA44_ED25519:
+        case ID_MLDSA44_ED25519_OPENSSH:
             params->mldsaLevel = WC_ML_DSA_44;
             params->mldsaSigSz = WC_MLDSA_44_SIG_SIZE;
             params->mldsaPubSz = WC_MLDSA_44_PUB_KEY_SIZE;
@@ -27281,11 +27324,15 @@ static int PrepareUserAuthRequestMlDsaComposite(WOLFSSH* ssh, word32* payloadSz,
         ret = GetOpenSshKey(keySig,
                 authData->sf.publicKey.privateKey,
                 authData->sf.publicKey.privateKeySz, &idx);
-        if (ret == WS_SUCCESS && keySig->keyId != keyId) {
+        /* The private key may carry the key type's other name. */
+        if (ret == WS_SUCCESS &&
+                KeyAlgoBaseId(keySig->keyId) != KeyAlgoBaseId(keyId)) {
             wolfSSH_KEY_clean(keySig);
             keySig->keyId = ID_NONE;
             ret = WS_KEY_FORMAT_E;
         }
+        if (ret == WS_SUCCESS)
+            keySig->keyId = keyId;
     }
 
     if (ret == WS_SUCCESS) {
@@ -27512,11 +27559,11 @@ static int DoUserAuthRequestMlDsaComposite(WOLFSSH* ssh,
             ret = GetSize(&publicKeyTypeSz, pk->publicKey, pk->publicKeySz, &i);
         }
         if (ret == 0) {
+            /* Either name of the key type will do. */
             publicKeyType = pk->publicKey + i;
             i += publicKeyTypeSz;
-            if (publicKeyTypeSz != pk->publicKeyTypeSz
-                    || WMEMCMP(publicKeyType,
-                            pk->publicKeyType, publicKeyTypeSz) != 0) {
+            if (KeyAlgoBaseId(NameToId((const char*)publicKeyType,
+                    publicKeyTypeSz)) != KeyAlgoBaseId(keyId)) {
                 ret = WS_INVALID_ALGO_ID;
             }
         }
