@@ -37,6 +37,7 @@
 #include <wolfssl/wolfcrypt/random.h>
 #include <wolfssl/wolfcrypt/integer.h>
 #include <wolfssl/wolfcrypt/hmac.h>
+#include <wolfssl/wolfcrypt/sha512.h>
 #include <wolfssl/wolfcrypt/error-crypt.h>
 #ifdef WOLFSSL_HAVE_MLKEM
     #include <wolfssl/wolfcrypt/wc_mlkem.h>
@@ -25375,6 +25376,568 @@ static int test_KeyAgreeEcdhMlKem_client(void)
 }
 #endif
 
+#ifndef WOLFSSH_NO_SNTRUP761X25519_SHA512
+
+#define SNTRUP_QC_SZ (WS_SNTRUP761_PUBLIC_KEY_SIZE + CURVE25519_KEYSIZE)
+#define SNTRUP_QS_SZ (WS_SNTRUP761_CIPHERTEXT_SIZE + CURVE25519_KEYSIZE)
+
+#if !defined(NO_AES) && defined(WOLFSSL_AES_DIRECT) && \
+    defined(WOLFSSL_AES_256) && !defined(NO_SHA256)
+#define UNIT_SNTRUP_KAT
+
+/* The AES-256 CTR DRBG (rng.c) that generated the NIST PQC known answers. */
+typedef struct {
+    byte key[32];
+    byte v[16];
+} KatDrbg;
+
+static int katDrbgBlock(KatDrbg* d, byte* out)
+{
+    Aes aes;
+    int i, ret;
+
+    for (i = 15; i >= 0; i--) {
+        if (++d->v[i] != 0)
+            break;
+    }
+    ret = wc_AesInit(&aes, NULL, INVALID_DEVID);
+    if (ret == 0) {
+        ret = wc_AesSetKey(&aes, d->key, sizeof(d->key), NULL,
+                AES_ENCRYPTION);
+        if (ret == 0)
+            ret = wc_AesEncryptDirect(&aes, out, d->v);
+        wc_AesFree(&aes);
+    }
+    return ret;
+}
+
+static int katDrbgUpdate(KatDrbg* d, const byte* provided)
+{
+    byte t[48];
+    int i, ret = 0;
+
+    for (i = 0; i < 3 && ret == 0; i++)
+        ret = katDrbgBlock(d, t + 16 * i);
+    if (ret == 0) {
+        if (provided != NULL) {
+            for (i = 0; i < 48; i++)
+                t[i] ^= provided[i];
+        }
+        WMEMCPY(d->key, t, 32);
+        WMEMCPY(d->v, t + 32, 16);
+    }
+    return ret;
+}
+
+static int katDrbgBytes(KatDrbg* d, byte* x, word32 xSz)
+{
+    byte block[16];
+    word32 n;
+    int ret = 0;
+
+    while (xSz > 0 && ret == 0) {
+        ret = katDrbgBlock(d, block);
+        n = xSz > 16 ? 16 : xSz;
+        WMEMCPY(x, block, n);
+        x += n;
+        xSz -= n;
+    }
+    if (ret == 0)
+        ret = katDrbgUpdate(d, NULL);
+    return ret;
+}
+
+/* SUPERCOP's urandom32() draws each 32-bit word of a random word list with
+ * its own call, which steps this DRBG differently from one long call. */
+static int katRand(void* ctx, byte* out, word32 sz)
+{
+    word32 i;
+    int ret = 0;
+
+    if (sz == 761 * 4) {
+        for (i = 0; i < sz && ret == 0; i += 4)
+            ret = katDrbgBytes((KatDrbg*)ctx, out + i, 4);
+        return ret;
+    }
+    return katDrbgBytes((KatDrbg*)ctx, out, sz);
+}
+
+typedef struct {
+    byte seed[48];
+    byte pkHash[WC_SHA256_DIGEST_SIZE];  /* SHA-256 of the KAT's pk */
+    byte skHash[WC_SHA256_DIGEST_SIZE];
+    byte ctHash[WC_SHA256_DIGEST_SIZE];
+    byte ss[WS_SNTRUP761_SHARED_SECRET_SIZE];
+} SntrupKat;
+
+/* count = 0 and 1 of KAT/kem/sntrup761/kat_kem.rsp, ntruprime-20201007 */
+static const SntrupKat sntrupKats[] = {
+    {
+        {
+            0x06, 0x15, 0x50, 0x23, 0x4D, 0x15, 0x8C, 0x5E, 0xC9, 0x55, 0x95,
+            0xFE, 0x04, 0xEF, 0x7A, 0x25, 0x76, 0x7F, 0x2E, 0x24, 0xCC, 0x2B,
+            0xC4, 0x79, 0xD0, 0x9D, 0x86, 0xDC, 0x9A, 0xBC, 0xFD, 0xE7, 0x05,
+            0x6A, 0x8C, 0x26, 0x6F, 0x9E, 0xF9, 0x7E, 0xD0, 0x85, 0x41, 0xDB,
+            0xD2, 0xE1, 0xFF, 0xA1
+        },
+        {
+            0xD1, 0x73, 0x6C, 0xF3, 0x21, 0x59, 0x29, 0x55, 0xC7, 0x18, 0xFA,
+            0x19, 0x1E, 0xF5, 0xB1, 0x13, 0x7D, 0xD7, 0x59, 0x3F, 0xF3, 0xB1,
+            0x8D, 0x5E, 0xD7, 0x33, 0xAC, 0x96, 0xE7, 0xD6, 0x5C, 0xE9
+        },
+        {
+            0x8F, 0x8F, 0x45, 0xCE, 0xF1, 0x84, 0xCC, 0x93, 0xE3, 0x87, 0xED,
+            0xC5, 0x47, 0x20, 0x10, 0x2E, 0x7F, 0x95, 0x24, 0x7E, 0xC0, 0x52,
+            0xAD, 0x84, 0x40, 0xD6, 0x5C, 0x93, 0x2D, 0x4F, 0x97, 0x3D
+        },
+        {
+            0xBE, 0xEC, 0x3D, 0xF6, 0xE2, 0xD1, 0xD6, 0x4E, 0xB7, 0xFA, 0x4C,
+            0x95, 0x60, 0x5F, 0xF3, 0x2A, 0xFF, 0x38, 0xAB, 0x0E, 0x23, 0xFF,
+            0x79, 0xFF, 0x61, 0xBB, 0xC9, 0x83, 0x2C, 0x31, 0xE8, 0x85
+        },
+        {
+            0x34, 0x4C, 0xA5, 0xE2, 0x5F, 0x6D, 0xA5, 0xEA, 0x95, 0xE4, 0xA6,
+            0x95, 0xB1, 0xC5, 0x44, 0x6E, 0xCA, 0x98, 0x59, 0x33, 0x45, 0x32,
+            0xE4, 0xA9, 0x53, 0x76, 0x69, 0xF0, 0x12, 0xC7, 0x43, 0xA2
+        }
+    },
+    {
+        {
+            0xD8, 0x1C, 0x4D, 0x8D, 0x73, 0x4F, 0xCB, 0xFB, 0xEA, 0xDE, 0x3D,
+            0x3F, 0x8A, 0x03, 0x9F, 0xAA, 0x2A, 0x2C, 0x99, 0x57, 0xE8, 0x35,
+            0xAD, 0x55, 0xB2, 0x2E, 0x75, 0xBF, 0x57, 0xBB, 0x55, 0x6A, 0xC8,
+            0x1A, 0xDD, 0xE6, 0xAE, 0xEB, 0x4A, 0x5A, 0x87, 0x5C, 0x3B, 0xFC,
+            0xAD, 0xFA, 0x95, 0x8F
+        },
+        {
+            0x09, 0x57, 0x04, 0x5D, 0x6D, 0x7F, 0x88, 0x63, 0x10, 0x7E, 0xAE,
+            0xC7, 0x61, 0x58, 0xBB, 0x99, 0xC9, 0xE2, 0xDB, 0x4B, 0x62, 0x3C,
+            0xA4, 0xCB, 0x8A, 0x32, 0xDC, 0x14, 0xA0, 0xAB, 0xDD, 0xC8
+        },
+        {
+            0x24, 0x3B, 0x86, 0x26, 0x1B, 0xA6, 0xAC, 0xA0, 0x15, 0xD4, 0x1D,
+            0xA3, 0x7F, 0x87, 0xEF, 0xD5, 0xB9, 0x4A, 0xC3, 0x91, 0xEB, 0xBA,
+            0x93, 0x6C, 0x57, 0x9F, 0x39, 0xCC, 0x29, 0x5F, 0x7F, 0x0A
+        },
+        {
+            0x03, 0x3A, 0xE1, 0x3A, 0x0C, 0x75, 0xC5, 0x4C, 0xC4, 0x7A, 0x14,
+            0xCB, 0xFC, 0xAB, 0x8F, 0x88, 0xAB, 0x9E, 0x29, 0x95, 0x52, 0x8E,
+            0x00, 0xA7, 0x15, 0x14, 0xE5, 0xEF, 0x6E, 0x3D, 0x3B, 0xD0
+        },
+        {
+            0x16, 0xC1, 0x51, 0x26, 0xF7, 0x34, 0xE5, 0x12, 0x68, 0xBA, 0x91,
+            0x6C, 0xE3, 0xB3, 0x9A, 0x72, 0xE1, 0x71, 0xAE, 0x79, 0xB8, 0xC2,
+            0xB6, 0xA6, 0x8B, 0x34, 0xAB, 0x0D, 0xC5, 0x62, 0x1B, 0x7E
+        }
+    }
+};
+#endif /* UNIT_SNTRUP_KAT */
+
+/* Small_bytes, the size of rho; sk is f, v, pk, rho, then a hash of pk. */
+#define SNTRUP_SMALL_BYTES 191
+#define SNTRUP_RHO_OFFSET \
+    (2 * SNTRUP_SMALL_BYTES + WS_SNTRUP761_PUBLIC_KEY_SIZE)
+
+/* An RNG that fails every draw of failSz bytes. */
+typedef struct {
+    WC_RNG* rng;
+    word32 failSz;
+} SntrupFailRand;
+
+static int sntrupFailRand(void* ctx, byte* out, word32 sz)
+{
+    SntrupFailRand* f = (SntrupFailRand*)ctx;
+
+    if (sz == f->failSz)
+        return RNG_FAILURE_E;
+    return wc_RNG_GenerateBlock(f->rng, out, sz);
+}
+
+/* SUPERCOP's secret for a rejected ciphertext:
+ * SHA-512(0 || SHA-512(3 || rho)[0..32) || ct)[0..32) */
+static int sntrupRejectSecret(byte* ss, const byte* ct, const byte* sk)
+{
+    wc_Sha512 sha;
+    byte in[1 + SNTRUP_SMALL_BYTES];
+    byte h[WC_SHA512_DIGEST_SIZE];
+    int ret;
+
+    in[0] = 3;
+    WMEMCPY(in + 1, sk + SNTRUP_RHO_OFFSET, SNTRUP_SMALL_BYTES);
+    ret = wc_Sha512Hash(in, sizeof(in), h);
+    if (ret == 0)
+        ret = wc_InitSha512(&sha);
+    if (ret == 0) {
+        in[0] = 0;
+        ret = wc_Sha512Update(&sha, in, 1);
+        if (ret == 0)
+            ret = wc_Sha512Update(&sha, h, WS_SNTRUP761_SHARED_SECRET_SIZE);
+        if (ret == 0)
+            ret = wc_Sha512Update(&sha, ct, WS_SNTRUP761_CIPHERTEXT_SIZE);
+        if (ret == 0)
+            ret = wc_Sha512Final(&sha, h);
+        wc_Sha512Free(&sha);
+    }
+    if (ret == 0)
+        WMEMCPY(ss, h, WS_SNTRUP761_SHARED_SECRET_SIZE);
+    return ret;
+}
+
+/* sntrup761 against the NIST PQC known answers, then keygen, encapsulation
+ * and decapsulation round trips, including implicit rejection. */
+static int test_Sntrup761(void)
+{
+    byte* pk = NULL;
+    byte* sk = NULL;
+    byte* ct = NULL;
+    byte ss[WS_SNTRUP761_SHARED_SECRET_SIZE];
+    byte ss2[WS_SNTRUP761_SHARED_SECRET_SIZE];
+    byte rej[WS_SNTRUP761_SHARED_SECRET_SIZE];
+    WC_RNG rng;
+    SntrupFailRand failRand;
+    int rngInit = 0;
+    int i;
+    int result = 0;
+#ifdef UNIT_SNTRUP_KAT
+    KatDrbg drbg;
+    byte digest[WC_SHA256_DIGEST_SIZE];
+    word32 k;
+#endif
+
+    pk = (byte*)WMALLOC(WS_SNTRUP761_PUBLIC_KEY_SIZE, NULL, DYNTYPE_TEMP);
+    sk = (byte*)WMALLOC(WS_SNTRUP761_SECRET_KEY_SIZE, NULL, DYNTYPE_TEMP);
+    ct = (byte*)WMALLOC(WS_SNTRUP761_CIPHERTEXT_SIZE, NULL, DYNTYPE_TEMP);
+    if (pk == NULL || sk == NULL || ct == NULL) {
+        result = -7400;
+        goto out;
+    }
+
+#ifdef UNIT_SNTRUP_KAT
+    for (k = 0; k < sizeof(sntrupKats) / sizeof(sntrupKats[0]); k++) {
+        const SntrupKat* kat = &sntrupKats[k];
+
+        WMEMSET(&drbg, 0, sizeof(drbg));
+        if (katDrbgUpdate(&drbg, kat->seed) != 0) {
+            result = -7401;
+            goto out;
+        }
+        if (wolfSSH_TestSntrup761MakeKey(pk, sk, katRand, &drbg) != WS_SUCCESS
+                || wolfSSH_TestSntrup761Encapsulate(ct, ss, pk, katRand, &drbg)
+                    != WS_SUCCESS) {
+            result = -7402;
+            goto out;
+        }
+        if (wc_Sha256Hash(pk, WS_SNTRUP761_PUBLIC_KEY_SIZE, digest) != 0
+                || WMEMCMP(digest, kat->pkHash, sizeof(digest)) != 0) {
+            result = -7403;
+            goto out;
+        }
+        if (wc_Sha256Hash(sk, WS_SNTRUP761_SECRET_KEY_SIZE, digest) != 0
+                || WMEMCMP(digest, kat->skHash, sizeof(digest)) != 0) {
+            result = -7404;
+            goto out;
+        }
+        if (wc_Sha256Hash(ct, WS_SNTRUP761_CIPHERTEXT_SIZE, digest) != 0
+                || WMEMCMP(digest, kat->ctHash, sizeof(digest)) != 0) {
+            result = -7405;
+            goto out;
+        }
+        if (WMEMCMP(ss, kat->ss, sizeof(ss)) != 0) {
+            result = -7406;
+            goto out;
+        }
+        if (wsSntrup761_Decapsulate(ss2, ct, sk, NULL) != WS_SUCCESS
+                || WMEMCMP(ss2, kat->ss, sizeof(ss2)) != 0) {
+            result = -7407;
+            goto out;
+        }
+    }
+#endif /* UNIT_SNTRUP_KAT */
+
+    if (wc_InitRng(&rng) != 0) {
+        result = -7408;
+        goto out;
+    }
+    rngInit = 1;
+
+    for (i = 0; i < 3; i++) {
+        if (wsSntrup761_MakeKey(pk, sk, &rng, NULL) != WS_SUCCESS
+                || wsSntrup761_Encapsulate(ct, ss, pk, &rng, NULL)
+                    != WS_SUCCESS
+                || wsSntrup761_Decapsulate(ss2, ct, sk, NULL) != WS_SUCCESS) {
+            result = -7409;
+            goto out;
+        }
+        if (WMEMCMP(ss, ss2, sizeof(ss)) != 0) {
+            result = -7410;
+            goto out;
+        }
+
+        /* A changed ciphertext still decapsulates, to the rejection
+         * secret. */
+        ct[i * 500] ^= 0x01;
+        if (wsSntrup761_Decapsulate(ss2, ct, sk, NULL) != WS_SUCCESS) {
+            result = -7411;
+            goto out;
+        }
+        if (sntrupRejectSecret(rej, ct, sk) != 0
+                || WMEMCMP(ss2, rej, sizeof(ss2)) != 0
+                || WMEMCMP(ss, ss2, sizeof(ss)) == 0) {
+            result = -7412;
+            goto out;
+        }
+    }
+
+    if (wsSntrup761_MakeKey(NULL, sk, &rng, NULL) != WS_BAD_ARGUMENT
+            || wsSntrup761_Encapsulate(ct, ss, pk, NULL, NULL)
+                != WS_BAD_ARGUMENT
+            || wsSntrup761_Decapsulate(ss2, NULL, sk, NULL)
+                != WS_BAD_ARGUMENT) {
+        result = -7413;
+        goto out;
+    }
+
+    /* A failed random draw fails the operation: a 761-word list in keygen
+     * and encapsulation, and rho, drawn last in keygen. */
+    failRand.rng = &rng;
+    failRand.failSz = 761 * 4;
+    if (wolfSSH_TestSntrup761MakeKey(pk, sk, sntrupFailRand, &failRand)
+                != WS_CRYPTO_FAILED
+            || wolfSSH_TestSntrup761Encapsulate(ct, ss, pk, sntrupFailRand,
+                &failRand) != WS_CRYPTO_FAILED) {
+        result = -7414;
+        goto out;
+    }
+    failRand.failSz = SNTRUP_SMALL_BYTES;
+    if (wolfSSH_TestSntrup761MakeKey(pk, sk, sntrupFailRand, &failRand)
+            != WS_CRYPTO_FAILED) {
+        result = -7415;
+        goto out;
+    }
+
+out:
+    if (rngInit)
+        wc_FreeRng(&rng);
+    WFREE(pk, NULL, DYNTYPE_TEMP);
+    WFREE(sk, NULL, DYNTYPE_TEMP);
+    WFREE(ct, NULL, DYNTYPE_TEMP);
+    return result;
+}
+
+
+/* RFC 9941 Appendix A: K is SHA-512 of the KEM key then the X25519 secret,
+ * sent as a string. */
+static int test_Sntrup761X25519_rfcVector(void)
+{
+    static const byte kemKey[WS_SNTRUP761_SHARED_SECRET_SIZE] = {
+        0x2C, 0x0C, 0x5A, 0x36, 0xE6, 0x77, 0x70, 0xB4, 0xD8, 0xAB, 0x38,
+        0x9A, 0x92, 0x96, 0x3A, 0xCD, 0x10, 0x82, 0x38, 0x36, 0x40, 0xBE,
+        0x2D, 0x66, 0x08, 0x02, 0xB8, 0x17, 0xCF, 0xEB, 0xB9, 0xBE
+    };
+    static const byte x25519[CURVE25519_KEYSIZE] = {
+        0x9B, 0x73, 0x7D, 0x41, 0xD6, 0xCF, 0xBB, 0x12, 0x56, 0xC5, 0x8C,
+        0xAD, 0x0A, 0x6A, 0xE2, 0xC9, 0xBF, 0x84, 0xA9, 0x0A, 0x72, 0x91,
+        0xEB, 0x52, 0xE4, 0xC1, 0x81, 0xC8, 0xD2, 0x44, 0x7B, 0x56
+    };
+    static const byte encodedK[LENGTH_SZ + WC_SHA512_DIGEST_SIZE] = {
+        0x00, 0x00, 0x00, 0x40, 0x42, 0x54, 0x58, 0x44, 0x6F, 0x22, 0x75,
+        0x63, 0x04, 0xDE, 0xD7, 0x5A, 0x1F, 0x23, 0xFE, 0xF9, 0xB1, 0x8B,
+        0x36, 0xEB, 0xE0, 0xE6, 0xE2, 0x60, 0xC3, 0x00, 0x12, 0x63, 0xB0,
+        0x18, 0x3F, 0x42, 0x49, 0x07, 0xE6, 0xD8, 0x22, 0xB3, 0xB7, 0x6C,
+        0x6C, 0x38, 0x37, 0xB5, 0xB4, 0x1F, 0xB0, 0xD0, 0x76, 0x35, 0xC7,
+        0x57, 0xE6, 0x5E, 0xFB, 0xEF, 0xCB, 0x5B, 0xC3, 0x8A, 0x1A, 0x15,
+        0xA9, 0x6D
+    };
+    WOLFSSH_CTX* ctx;
+    WOLFSSH* ssh = NULL;
+    int result = 0;
+
+    ctx = wolfSSH_CTX_new(WOLFSSH_ENDPOINT_CLIENT, NULL);
+    if (ctx != NULL)
+        ssh = wolfSSH_new(ctx);
+    if (ssh == NULL) {
+        result = -7420;
+        goto out;
+    }
+
+    WMEMCPY(ssh->k, kemKey, sizeof(kemKey));
+    WMEMCPY(ssh->k + sizeof(kemKey), x25519, sizeof(x25519));
+    ssh->kSz = sizeof(kemKey) + sizeof(x25519);
+    if (wolfSSH_TestHashSntrup761X25519Secret(ssh, WC_HASH_TYPE_SHA512)
+            != WS_SUCCESS) {
+        result = -7421;
+        goto out;
+    }
+    /* K goes into the exchange hash as a string: its length, then K. */
+    if (ssh->kSz != WC_SHA512_DIGEST_SIZE
+            || encodedK[0] != 0 || encodedK[1] != 0 || encodedK[2] != 0
+            || encodedK[3] != ssh->kSz
+            || WMEMCMP(ssh->k, encodedK + LENGTH_SZ, ssh->kSz) != 0) {
+        result = -7422;
+    }
+
+out:
+    wolfSSH_free(ssh);
+    wolfSSH_CTX_free(ctx);
+    return result;
+}
+
+
+/* A client KEX state as SendKexDhInit leaves it, with Q_C in qc. */
+static int sntrupClientSetup(WOLFSSH* ssh, byte* qc)
+{
+    word32 pubSz = CURVE25519_KEYSIZE;
+    HandshakeInfo* hs = ssh->handshake;
+
+    hs->kexId = ID_SNTRUP761X25519_SHA512;
+    hs->useCurve25519 = 1;
+    hs->useSntrup = 1;
+    if (wc_curve25519_init(&hs->privKey.curve25519) != 0
+            || wc_curve25519_make_key(ssh->rng, CURVE25519_KEYSIZE,
+                &hs->privKey.curve25519) != 0
+            || wc_curve25519_export_public_ex(&hs->privKey.curve25519,
+                qc + WS_SNTRUP761_PUBLIC_KEY_SIZE, &pubSz,
+                EC25519_LITTLE_ENDIAN) != 0
+            || wsSntrup761_MakeKey(qc, hs->x, ssh->rng, NULL) != WS_SUCCESS)
+        return -1;
+    hs->xSz = WS_SNTRUP761_SECRET_KEY_SIZE;
+    ssh->kSz = MAX_KEX_KEY_SZ;
+    return 0;
+}
+
+/* Both sides of the KEX agree on K = SHA-512(KEM secret || X25519 secret),
+ * and each side refuses a peer value of the wrong length (RFC 9941 sec. 3). */
+static int test_KeyAgreeSntrup761X25519(void)
+{
+    WOLFSSH_CTX* cCtx = NULL;
+    WOLFSSH_CTX* sCtx = NULL;
+    WOLFSSH* c = NULL;
+    WOLFSSH* s = NULL;
+    byte* qc = NULL;
+    byte* qs = NULL;
+    byte* sk = NULL;
+    byte expected[WS_SNTRUP761_SHARED_SECRET_SIZE + CURVE25519_KEYSIZE];
+    byte expectedK[WC_SHA512_DIGEST_SIZE];
+    word32 qsSz, xSz;
+    word32 badSz[4];
+    curve25519_key peer;
+    int peerInit = 0;
+    int i, ret;
+    int result = 0;
+
+    qc = (byte*)WMALLOC(SNTRUP_QC_SZ + 1, NULL, DYNTYPE_TEMP);
+    qs = (byte*)WMALLOC(KEX_F_SIZE, NULL, DYNTYPE_TEMP);
+    sk = (byte*)WMALLOC(WS_SNTRUP761_SECRET_KEY_SIZE, NULL, DYNTYPE_TEMP);
+    cCtx = wolfSSH_CTX_new(WOLFSSH_ENDPOINT_CLIENT, NULL);
+    sCtx = wolfSSH_CTX_new(WOLFSSH_ENDPOINT_SERVER, NULL);
+    if (qc == NULL || qs == NULL || sk == NULL || cCtx == NULL
+            || sCtx == NULL) {
+        result = -7430;
+        goto out;
+    }
+    c = wolfSSH_new(cCtx);
+    s = wolfSSH_new(sCtx);
+    if (c == NULL || s == NULL || c->handshake == NULL
+            || s->handshake == NULL) {
+        result = -7431;
+        goto out;
+    }
+
+    /* Agreement. */
+    if (sntrupClientSetup(c, qc) != 0) {
+        result = -7432;
+        goto out;
+    }
+    WMEMCPY(sk, c->handshake->x, WS_SNTRUP761_SECRET_KEY_SIZE);
+    WMEMCPY(s->handshake->e, qc, SNTRUP_QC_SZ);
+    s->handshake->eSz = SNTRUP_QC_SZ;
+    s->handshake->kexId = ID_SNTRUP761X25519_SHA512;
+    s->kSz = MAX_KEX_KEY_SZ;
+    qsSz = KEX_F_SIZE;
+    ret = wolfSSH_TestKeyAgreeSntrup761X25519_server(s, WC_HASH_TYPE_SHA512,
+            qs, &qsSz);
+    if (ret != WS_SUCCESS || qsSz != SNTRUP_QS_SZ
+            || s->kSz != WC_SHA512_DIGEST_SIZE) {
+        result = -7433;
+        goto out;
+    }
+
+    /* The expected K, from the client's keys: the KEM secret first. */
+    xSz = CURVE25519_KEYSIZE;
+    if (wsSntrup761_Decapsulate(expected, qs, sk, NULL) != WS_SUCCESS
+            || wc_curve25519_init(&peer) != 0) {
+        result = -7434;
+        goto out;
+    }
+    peerInit = 1;
+    if (wc_curve25519_import_public_ex(qs + WS_SNTRUP761_CIPHERTEXT_SIZE,
+                CURVE25519_KEYSIZE, &peer, EC25519_LITTLE_ENDIAN) != 0
+            || wc_curve25519_shared_secret_ex(&c->handshake->privKey.curve25519,
+                &peer, expected + WS_SNTRUP761_SHARED_SECRET_SIZE, &xSz,
+                EC25519_LITTLE_ENDIAN) != 0
+            || wc_Sha512Hash(expected, sizeof(expected), expectedK) != 0) {
+        result = -7435;
+        goto out;
+    }
+
+    ret = wolfSSH_TestKeyAgreeSntrup761X25519_client(c, WC_HASH_TYPE_SHA512,
+            qs, qsSz);
+    if (ret != WS_SUCCESS || c->kSz != WC_SHA512_DIGEST_SIZE
+            || WMEMCMP(c->k, expectedK, sizeof(expectedK)) != 0
+            || WMEMCMP(s->k, expectedK, sizeof(expectedK)) != 0) {
+        result = -7436;
+        goto out;
+    }
+
+    /* The client refuses a Q_S of any other size. */
+    badSz[0] = SNTRUP_QS_SZ - 1;
+    badSz[1] = SNTRUP_QS_SZ + 1;
+    badSz[2] = WS_SNTRUP761_CIPHERTEXT_SIZE;
+    badSz[3] = 0;
+    for (i = 0; i < 4; i++) {
+        if (sntrupClientSetup(c, qc) != 0) {
+            result = -7437;
+            goto out;
+        }
+        ret = wolfSSH_TestKeyAgreeSntrup761X25519_client(c,
+                WC_HASH_TYPE_SHA512, qs, badSz[i]);
+        if (ret != WS_CRYPTO_FAILED || c->kSz != 0) {
+            result = -7438;
+            goto out;
+        }
+    }
+
+    /* The server refuses a Q_C of any other size. */
+    badSz[0] = SNTRUP_QC_SZ - 1;
+    badSz[1] = SNTRUP_QC_SZ + 1;
+    badSz[2] = WS_SNTRUP761_PUBLIC_KEY_SIZE;
+    badSz[3] = CURVE25519_KEYSIZE;
+    for (i = 0; i < 4; i++) {
+        s->handshake->eSz = badSz[i];
+        s->kSz = MAX_KEX_KEY_SZ;
+        qsSz = KEX_F_SIZE;
+        ret = wolfSSH_TestKeyAgreeSntrup761X25519_server(s,
+                WC_HASH_TYPE_SHA512, qs, &qsSz);
+        if (ret != WS_CRYPTO_FAILED || qsSz != 0 || s->kSz != 0) {
+            result = -7439;
+            goto out;
+        }
+    }
+
+out:
+    if (peerInit)
+        wc_curve25519_free(&peer);
+    wolfSSH_free(c);
+    wolfSSH_free(s);
+    wolfSSH_CTX_free(cCtx);
+    wolfSSH_CTX_free(sCtx);
+    WFREE(qc, NULL, DYNTYPE_TEMP);
+    WFREE(qs, NULL, DYNTYPE_TEMP);
+    WFREE(sk, NULL, DYNTYPE_TEMP);
+    return result;
+}
+#endif /* !WOLFSSH_NO_SNTRUP761X25519_SHA512 */
+
 #if defined(WOLFSSH_SCP) && !defined(WOLFSSH_SCP_USER_CALLBACKS) && \
     !defined(NO_FILESYSTEM) && !defined(WOLFSSL_NUCLEUS) && \
     !defined(_WIN32) && !defined(WOLFSSH_ZEPHYR)
@@ -32628,6 +33191,22 @@ int wolfSSH_UnitTest(int argc, char** argv)
     !defined(WOLFSSH_NO_CURVE25519_MLKEM768_SHA256)
     unitResult = test_KeyAgreeEcdhMlKem_client();
     printf("KeyAgreeEcdhMlKem_client: %s\n",
+            (unitResult == 0 ? "SUCCESS" : "FAILED"));
+    testResult = testResult || unitResult;
+#endif
+
+#ifndef WOLFSSH_NO_SNTRUP761X25519_SHA512
+    unitResult = test_Sntrup761();
+    printf("Sntrup761: %s\n", (unitResult == 0 ? "SUCCESS" : "FAILED"));
+    testResult = testResult || unitResult;
+
+    unitResult = test_Sntrup761X25519_rfcVector();
+    printf("Sntrup761X25519_rfcVector: %s\n",
+            (unitResult == 0 ? "SUCCESS" : "FAILED"));
+    testResult = testResult || unitResult;
+
+    unitResult = test_KeyAgreeSntrup761X25519();
+    printf("KeyAgreeSntrup761X25519: %s\n",
             (unitResult == 0 ? "SUCCESS" : "FAILED"));
     testResult = testResult || unitResult;
 #endif
