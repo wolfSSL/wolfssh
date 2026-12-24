@@ -50,6 +50,7 @@
 #include <wolfssl/wolfcrypt/error-crypt.h>
 #include <wolfssl/wolfcrypt/logging.h>
 #include <wolfssl/wolfcrypt/asn_public.h>
+#include <wolfssl/wolfcrypt/random.h>
 #ifdef WOLFSSH_CERTS
     #include <wolfssl/ssl.h>
 #endif
@@ -97,6 +98,12 @@
 #include "auth.h"
 
 #include <signal.h>
+#ifndef _WIN32
+    #include <errno.h>
+    #include <fcntl.h>
+    #include <poll.h>
+    #include <unistd.h>
+#endif
 
 #ifdef NO_INLINE
     #include <wolfssh/misc.h>
@@ -179,8 +186,39 @@ typedef struct WOLFSSHD_CONNECTION {
      * POSIX uses the file-scope loginGraceTimedOut flag instead */
     volatile byte  timeOut;
     PTP_TIMER      loginTimer; /* threadpool timer enforcing login grace time */
+    byte           inStartup;  /* counted in startupCount */
+#else
+    int            startupFd;  /* closing it frees the MaxStartups slot */
 #endif
 } WOLFSSHD_CONNECTION;
+
+/* Connections that have yet to authenticate, for MaxStartups. */
+#ifdef _WIN32
+static volatile LONG startupCount = 0;
+#else
+/* Entry 0 is the listening socket. Each one after it is the read end of a pipe
+ * whose write end only that connection's child holds, so it hangs up when the
+ * child authenticates or exits. */
+static struct pollfd* startupFds = NULL;
+static word32 startupFdsSz = 0;  /* entries allocated */
+static word32 startupCount = 0;  /* pipes in use */
+#endif
+
+/* Stops counting the connection against MaxStartups. Safe to repeat. */
+static void EndStartup(WOLFSSHD_CONNECTION* conn)
+{
+#ifdef _WIN32
+    if (conn->inStartup) {
+        conn->inStartup = 0;
+        InterlockedDecrement(&startupCount);
+    }
+#else
+    if (conn->startupFd >= 0) {
+        close(conn->startupFd);
+        conn->startupFd = -1;
+    }
+#endif
+}
 
 #ifdef __unix__
 
@@ -4120,18 +4158,15 @@ static int UserAuthResult(byte result,
         WS_UserAuthData* authData, void* userAuthResultCtx)
 {
     int ret = WS_SUCCESS;
-#if defined(WOLFSSH_OSSH_CERTS) && !defined(_WIN32)
     WOLFSSHD_CONNECTION* conn = (WOLFSSHD_CONNECTION*)userAuthResultCtx;
-#else
+
     (void)authData;
-#endif
 
     if (result == WOLFSSH_USERAUTH_SUCCESS) {
         /* authentication finished in time, cancel the login grace timer */
     #ifdef _WIN32
-        CancelLoginTimer((WOLFSSHD_CONNECTION*)userAuthResultCtx);
+        CancelLoginTimer(conn);
     #else
-        (void)userAuthResultCtx;
         alarm(0);
     #endif
     #if defined(WOLFSSH_OSSH_CERTS) && !defined(_WIN32)
@@ -4146,6 +4181,9 @@ static int UserAuthResult(byte result,
                     authData->sf.publicKey.forceCommandSz);
         }
     #endif
+        if (ret == WS_SUCCESS && conn != NULL) {
+            EndStartup(conn);
+        }
     }
 
     return ret;
@@ -4399,6 +4437,10 @@ static void* HandleConnection(void* arg)
                 "[SSHD] Failed to accept WOLFSSH connection from %s error %d",
                 conn->ip, ret);
         }
+        else {
+            /* UserAuthResult() only hears about public key logins */
+            EndStartup(conn);
+        }
     }
 
     if (ret == WS_SUCCESS || ret == WS_SFTP_COMPLETE || ret == WS_SCP_INIT) {
@@ -4623,6 +4665,7 @@ static void* HandleConnection(void* arg)
 #ifdef _WIN32
     if (conn != NULL) {
         threaded = conn->isThreaded;
+        EndStartup(conn);
         /* free the per-connection auth allocated in StartSSHD */
         wolfSSHD_AuthFreeUser(conn->auth);
     }
@@ -4649,6 +4692,74 @@ static void* HandleConnection(void* arg)
 }
 
 
+#ifndef _WIN32
+#define WOLFSSHD_STARTUP_GROW 16
+
+/* Makes room in startupFds for one more pipe. Returns WS_SUCCESS on success. */
+static int GrowStartupFds(void)
+{
+    struct pollfd* fds;
+    word32 sz = startupFdsSz + WOLFSSHD_STARTUP_GROW;
+
+    if (startupCount + 1 < startupFdsSz) {
+        return WS_SUCCESS;
+    }
+
+    fds = (struct pollfd*)WMALLOC(sz * sizeof(*fds), NULL, DYNTYPE_SSHD);
+    if (fds == NULL) {
+        return WS_MEMORY_E;
+    }
+    WMEMSET(fds, 0, sz * sizeof(*fds));
+    if (startupFds != NULL) {
+        WMEMCPY(fds, startupFds, startupFdsSz * sizeof(*fds));
+        WFREE(startupFds, NULL, DYNTYPE_SSHD);
+    }
+    startupFds = fds;
+    startupFdsSz = sz;
+
+    return WS_SUCCESS;
+}
+
+/* Closes the read end of every startup pipe. */
+static void FreeStartupFds(void)
+{
+    word32 i;
+
+    for (i = 1; i <= startupCount; i++) {
+        close(startupFds[i].fd);
+    }
+    WFREE(startupFds, NULL, DYNTYPE_SSHD);
+    startupFds = NULL;
+    startupFdsSz = 0;
+    startupCount = 0;
+}
+#endif
+
+/* Applies MaxStartups to a connection just accepted. Returns 1 to drop it. */
+static int DropStartup(const WOLFSSHD_CONFIG* conf)
+{
+    WC_RNG rng;
+    word32 roll = 0;
+    int rate;
+    int rc;
+
+    rate = wolfSSHD_ConfigGetDropRate(conf, (word32)startupCount);
+    if (rate <= 0) {
+        return 0;
+    }
+    if (rate >= 100) {
+        return 1;
+    }
+
+    rc = wc_InitRng(&rng);
+    if (rc == 0) {
+        rc = wc_RNG_GenerateBlock(&rng, (byte*)&roll, sizeof(roll));
+        wc_FreeRng(&rng);
+    }
+
+    return rc != 0 || (int)(roll % 100) < rate;
+}
+
 /* returns WS_SUCCESS on success */
 static int NewConnection(WOLFSSHD_CONNECTION* conn)
 {
@@ -4656,10 +4767,20 @@ static int NewConnection(WOLFSSHD_CONNECTION* conn)
     int ret = WS_SUCCESS;
 #ifndef WIN32
     int pd = 0;
+    int startup[2] = {-1, -1};
+
+    if (GrowStartupFds() != WS_SUCCESS || pipe(startup) != 0) {
+        wolfSSH_Log(WS_LOG_ERROR, "[SSHD] Issue creating startup pipe");
+        return WS_FATAL_ERROR;
+    }
+    (void)fcntl(startup[0], F_SETFD, FD_CLOEXEC);
+    (void)fcntl(startup[1], F_SETFD, FD_CLOEXEC);
 
     pd = fork();
     if (pd < 0) {
         wolfSSH_Log(WS_LOG_ERROR, "[SSHD] Issue spawning new process");
+        close(startup[0]);
+        close(startup[1]);
         ret = -1;
     }
 
@@ -4667,6 +4788,9 @@ static int NewConnection(WOLFSSHD_CONNECTION* conn)
         if (pd == 0) {
             /* child process */
             WCLOSESOCKET(conn->listenFd);
+            close(startup[0]);
+            FreeStartupFds();
+            conn->startupFd = startup[1];
             signal(SIGINT, SIG_DFL);
             /* fork copies the parent's log suppression state; reset it so the
              * child neither drops its first message nor claims the parent's
@@ -4685,6 +4809,12 @@ static int NewConnection(WOLFSSHD_CONNECTION* conn)
             wolfSSH_Log(WS_LOG_INFO, "[SSHD] Spawned new process %d\n", pd);
             WCLOSESOCKET(conn->fd);
 
+            close(startup[1]);
+            startupCount++;
+            startupFds[startupCount].fd = startup[0];
+            startupFds[startupCount].events = POLLIN;
+            startupFds[startupCount].revents = 0;
+
             /* the child process has its own copy of the connection, free the
                parent's copy here */
             WFREE(conn, NULL, DYNTYPE_SSHD);
@@ -4695,8 +4825,11 @@ static int NewConnection(WOLFSSHD_CONNECTION* conn)
     DWORD id;
 
     if (conn->isThreaded) {
+        conn->inStartup = 1;
+        InterlockedIncrement(&startupCount);
         t = CreateThread(NULL, 0, HandleConnection, (void*)conn, 0, &id);
         if (t == NULL) {
+            EndStartup(conn);
             wolfSSH_Log(WS_LOG_ERROR, "[SSHD] Issue creating new thread");
             ret = WS_FATAL_ERROR;
         }
@@ -4716,7 +4849,54 @@ static int NewConnection(WOLFSSHD_CONNECTION* conn)
 
 
 /* return positive for a pending connection, 0 for none, negative on a
- * select() failure the accept loop cannot recover from */
+ * select() or poll() failure the accept loop cannot recover from */
+#ifndef _WIN32
+static int PendingConnection(WS_SOCKET_T fd)
+{
+    int ret;
+    word32 i;
+
+    if (GrowStartupFds() != WS_SUCCESS) {
+        wolfSSH_Log(WS_LOG_ERROR, "[SSHD] Failed to malloc startup list");
+        return WS_FATAL_ERROR;
+    }
+    startupFds[0].fd = fd;
+    startupFds[0].events = POLLIN;
+
+    ret = poll(startupFds, (nfds_t)(startupCount + 1),
+            WOLFSSHD_TIMEOUT * 1000);
+    if (ret < 0) {
+        if (errno == EINTR) {
+            return 0;
+        }
+        wolfSSH_Log(WS_LOG_ERROR, "[SSHD] TCP socket error on poll()");
+        return WS_FATAL_ERROR;
+    }
+    if (ret == 0) {
+        return 0;
+    }
+
+    /* backwards, as the last entry fills the hole a removed one leaves */
+    for (i = startupCount; i > 0; i--) {
+        if (startupFds[i].revents != 0) {
+            close(startupFds[i].fd);
+            startupFds[i] = startupFds[startupCount];
+            startupCount--;
+        }
+    }
+
+    if (startupFds[0].revents & POLLNVAL) {
+        wolfSSH_Log(WS_LOG_ERROR, "[SSHD] Listening socket is not open");
+        return WS_FATAL_ERROR;
+    }
+    if (startupFds[0].revents != 0) {
+        wolfSSH_Log(WS_LOG_INFO, "[SSHD] Incoming TCP data found");
+        return 1;
+    }
+
+    return 0;
+}
+#else
 static int PendingConnection(WS_SOCKET_T fd)
 {
     int ret;
@@ -4753,6 +4933,7 @@ static int PendingConnection(WS_SOCKET_T fd)
     }
     return ret;
 }
+#endif
 
 /* Listens on the numeric ListenAddress only. Returns WS_SUCCESS on success. */
 static int SSHD_ListenOnAddress(WS_SOCKET_T* listenFd, const char* addr,
@@ -5296,6 +5477,7 @@ static int StartSSHD(int argc, char** argv)
         while (ret == WS_SUCCESS && quit == 0) {
             WOLFSSHD_CONNECTION* conn;
             int pending;
+            int drop;
 #ifdef WOLFSSL_NUCLEUS
             struct addr_struct clientAddr;
 #else
@@ -5318,6 +5500,8 @@ static int StartSSHD(int argc, char** argv)
 #ifdef _WIN32
             conn->timeOut = 0;
             conn->loginTimer = NULL;
+#else
+            conn->startupFd = -1;
 #endif
 
             /* wait for a connection */
@@ -5391,12 +5575,17 @@ static int StartSSHD(int argc, char** argv)
                     conn->auth = connAuth;
                 }
 #endif
+                drop = DropStartup(conf);
+                if (drop) {
+                    wolfSSH_Log(WS_LOG_ERROR, "[SSHD] MaxStartups reached, "
+                        "dropping connection from %s", conn->ip);
+                }
                 /* Not assigned to ret: a failed fork() or CreateThread()
                  * belongs to this connection only, and ret is the loop
                  * condition, so it would stop the daemon accepting. */
-                if (NewConnection(conn) != WS_SUCCESS) {
-                    /* on failure the connection was not handed off, it is
-                       still owned here and needs cleaned up */
+                if (drop || NewConnection(conn) != WS_SUCCESS) {
+                    /* the connection was not handed off, it is still owned
+                       here and needs cleaned up */
                     WCLOSESOCKET(conn->fd);
                 #ifdef _WIN32
                     wolfSSHD_AuthFreeUser(conn->auth);
@@ -5422,6 +5611,9 @@ static int StartSSHD(int argc, char** argv)
             wolfSSHDLoggingFlush();
             fprintf(logFile, "Closing down wolfSSHD\n");
         }
+    #ifndef _WIN32
+        FreeStartupFds();
+    #endif
     }
 
 #ifdef _WIN32
