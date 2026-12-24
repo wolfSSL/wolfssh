@@ -114,6 +114,9 @@ struct WOLFSSHD_CONFIG {
     word32 setMask;
     word32 hostKeyFileSz;
     long  loginTimer;
+    word32 startupsBegin; /* MaxStartups begin:rate:full */
+    word32 startupsRate;
+    word32 startupsFull;
     word16 port;
     byte usePrivilegeSeparation:2;
     byte passwordAuth:1;
@@ -288,6 +291,9 @@ WOLFSSHD_CONFIG* wolfSSHD_ConfigNew(void* heap)
         ret->passwordAuth = 1;
         ret->pubKeyAuth = 1;
         ret->loginTimer = 120;
+        ret->startupsBegin = 10;
+        ret->startupsRate = 30;
+        ret->startupsFull = 100;
         ret->strictModes = 1; /* on by default, matching OpenSSH */
     }
     return ret;
@@ -431,6 +437,9 @@ static WOLFSSHD_CONFIG* wolfSSHD_ConfigCopy(WOLFSSHD_CONFIG* conf)
 
         if (ret == WS_SUCCESS) {
             newConf->loginTimer   = conf->loginTimer;
+            newConf->startupsBegin = conf->startupsBegin;
+            newConf->startupsRate  = conf->startupsRate;
+            newConf->startupsFull  = conf->startupsFull;
             newConf->port         = conf->port;
             newConf->passwordAuth = conf->passwordAuth;
             newConf->pubKeyAuth   = conf->pubKeyAuth;
@@ -537,7 +546,8 @@ enum {
     OPT_HOST_KEY_STORE          = 32,
     OPT_HOST_KEY_STORE_SUBJECT  = 33,
     OPT_HOST_KEY_STORE_FLAGS    = 34,
-    OPT_LISTEN_ADDRESS          = 35
+    OPT_LISTEN_ADDRESS          = 35,
+    OPT_MAX_STARTUPS            = 36
 };
 
 /* bit in WOLFSSHD_CONFIG.setMask recording that option 'o' was set on a node.
@@ -567,6 +577,7 @@ static const CONFIG_OPTION options[] = {
     {OPT_ACCEPT_ENV,              "AcceptEnv"},
     {OPT_PROTOCOL,                "Protocol"},
     {OPT_LOGIN_GRACE_TIME,        "LoginGraceTime"},
+    {OPT_MAX_STARTUPS,            "MaxStartups"},
     {OPT_HOST_KEY,                "HostKey"},
     {OPT_PASSWORD_AUTH,           "PasswordAuthentication"},
     {OPT_PUBKEY_AUTH,             "PubkeyAuthentication"},
@@ -683,6 +694,59 @@ static int HandleLoginGraceTime(WOLFSSHD_CONFIG* conf, const char* value)
             wolfSSH_Log(WS_LOG_INFO, "[SSHD] Setting login grace time to "
                         "%ld", num);
         }
+    }
+
+    return ret;
+}
+
+/* Parses "full" or "begin:rate:full". Returns WS_SUCCESS on success. */
+static int HandleMaxStartups(WOLFSSHD_CONFIG* conf, const char* value)
+{
+    int ret = WS_SUCCESS;
+    int count = 0;
+    int sz;
+    long num[3] = {0, 0, 0};
+
+    if (conf == NULL || value == NULL) {
+        ret = WS_BAD_ARGUMENT;
+    }
+
+    while (ret == WS_SUCCESS) {
+        for (sz = 0; value[sz] != '\0' && value[sz] != ':'; sz++);
+
+        num[count] = GetConfigInt(value, sz, 0, conf->heap);
+        if (num[count] <= 0) {
+            ret = WS_BAD_ARGUMENT;
+        }
+        count++;
+        if (value[sz] == '\0') {
+            break;
+        }
+        if (count == 3) {
+            ret = WS_BAD_ARGUMENT;
+        }
+        value += sz + 1;
+    }
+
+    if (ret == WS_SUCCESS) {
+        if (count == 1) {
+            num[1] = 100;
+            num[2] = num[0];
+        }
+        else if (count != 3 || num[1] > 100 || num[0] > num[2]) {
+            ret = WS_BAD_ARGUMENT;
+        }
+    }
+
+    if (ret == WS_SUCCESS) {
+        conf->startupsBegin = (word32)num[0];
+        conf->startupsRate  = (word32)num[1];
+        conf->startupsFull  = (word32)num[2];
+        wolfSSH_Log(WS_LOG_INFO, "[SSHD] Setting max startups to %ld:%ld:%ld",
+                num[0], num[1], num[2]);
+    }
+    else {
+        wolfSSH_Log(WS_LOG_ERROR, "[SSHD] Invalid MaxStartups");
     }
 
     return ret;
@@ -1598,6 +1662,12 @@ static int HandleConfigOption(WOLFSSHD_CONFIG** conf, int opt,
             break;
         case OPT_LOGIN_GRACE_TIME:
             ret = HandleLoginGraceTime(*conf, value);
+            break;
+        case OPT_MAX_STARTUPS:
+            ret = CheckNotInMatch(*conf, "MaxStartups");
+            if (ret == WS_SUCCESS) {
+                ret = HandleMaxStartups(*conf, value);
+            }
             break;
         case OPT_HOST_KEY:
             /* TODO: Add logic to check if file exists? */
@@ -2766,6 +2836,26 @@ long wolfSSHD_ConfigGetGraceTime(const WOLFSSHD_CONFIG* conf)
 
     if (conf != NULL) {
         ret = conf->loginTimer;
+    }
+
+    return ret;
+}
+
+int wolfSSHD_ConfigGetDropRate(const WOLFSSHD_CONFIG* conf, word32 startups)
+{
+    int ret = 100;
+
+    if (conf != NULL) {
+        if (startups < conf->startupsBegin) {
+            ret = 0;
+        }
+        else if (startups < conf->startupsFull) {
+            /* a linear climb from rate at begin to 100 at full */
+            ret = (int)(conf->startupsRate +
+                (word64)(100 - conf->startupsRate) *
+                (startups - conf->startupsBegin) /
+                (conf->startupsFull - conf->startupsBegin));
+        }
     }
 
     return ret;

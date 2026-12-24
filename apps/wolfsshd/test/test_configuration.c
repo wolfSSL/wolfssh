@@ -233,6 +233,14 @@ static int test_ConfigDefaults(void)
             ret = WS_FATAL_ERROR;
     }
     if (ret == WS_SUCCESS) {
+        /* MaxStartups 10:30:100 */
+        if (wolfSSHD_ConfigGetDropRate(conf, 9) != 0 ||
+                wolfSSHD_ConfigGetDropRate(conf, 10) != 30 ||
+                wolfSSHD_ConfigGetDropRate(conf, 99) != 99 ||
+                wolfSSHD_ConfigGetDropRate(conf, 100) != 100)
+            ret = WS_FATAL_ERROR;
+    }
+    if (ret == WS_SUCCESS) {
         if (wolfSSHD_ConfigGetPort(conf) != 22)
             ret = WS_FATAL_ERROR;
     }
@@ -396,6 +404,25 @@ static int test_ParseConfigLine(void)
             1},
         {"Login grace time group overflow", "LoginGraceTime 35791394m1h", 1},
 
+        /* MaxStartups tests. */
+        {"Max startups single", "MaxStartups 5", 0},
+        {"Max startups triple", "MaxStartups 10:30:60", 0},
+        {"Max startups begin equals full", "MaxStartups 10:30:10", 0},
+        {"Max startups rate 100", "MaxStartups 10:100:60", 0},
+        {"Max startups zero", "MaxStartups 0", 1},
+        {"Max startups negative", "MaxStartups -1", 1},
+        {"Max startups word", "MaxStartups none", 1},
+        {"Max startups pair", "MaxStartups 10:30", 1},
+        {"Max startups four fields", "MaxStartups 10:30:60:70", 1},
+        {"Max startups trailing colon", "MaxStartups 10:30:60:", 1},
+        {"Max startups empty field", "MaxStartups 10::60", 1},
+        {"Max startups zero begin", "MaxStartups 0:30:60", 1},
+        {"Max startups zero rate", "MaxStartups 10:0:60", 1},
+        {"Max startups rate over 100", "MaxStartups 10:101:60", 1},
+        {"Max startups begin over full", "MaxStartups 61:30:60", 1},
+        {"Max startups trailing junk", "MaxStartups 10:30:60x", 1},
+        {"Max startups overflow", "MaxStartups 2147483648", 1},
+
         /* Permit empty password tests. */
         {"Permit empty password no", "PermitEmptyPasswords no", 0},
         {"Permit empty password yes", "PermitEmptyPasswords yes", 0},
@@ -528,6 +555,36 @@ static int test_ParseConfigLine(void)
                     wolfSSHD_ConfigGetGraceTime(conf) == times[i].expect);
         }
     }
+
+    /* the drop rate climbs from rate at begin to 100 at full */
+    if (ret == WS_SUCCESS) {
+        static const struct {
+            const char* line;
+            word32 startups;
+            int expect;
+        } rates[] = {
+            { "MaxStartups 3", 2, 0 },
+            { "MaxStartups 3", 3, 100 },
+            { "MaxStartups 10:30:60", 0, 0 },
+            { "MaxStartups 10:30:60", 9, 0 },
+            { "MaxStartups 10:30:60", 10, 30 },
+            { "MaxStartups 10:30:60", 35, 65 },
+            { "MaxStartups 10:30:60", 59, 98 },
+            { "MaxStartups 10:30:60", 60, 100 },
+            { "MaxStartups 10:30:60", 1000, 100 },
+            { "MaxStartups 10:30:10", 10, 100 },
+            { "MaxStartups 1:1:2147483647", 2147483646, 99 },
+        };
+
+        for (i = 0; ret == WS_SUCCESS &&
+                i < (int)(sizeof(rates) / sizeof(*rates)); i++) {
+            Log("    Testing scenario: %s drops %d%% at %u.", rates[i].line,
+                    rates[i].expect, rates[i].startups);
+            ret = CheckScenario(PCL(rates[i].line) == WS_SUCCESS &&
+                    wolfSSHD_ConfigGetDropRate(conf, rates[i].startups) ==
+                    rates[i].expect);
+        }
+    }
 #undef PCL
 
     if (conf != NULL)
@@ -569,6 +626,7 @@ static int test_ConfigCopy(void)
     /* scalar fields */
     if (ret == WS_SUCCESS) ret = PCL("Port 2222");
     if (ret == WS_SUCCESS) ret = PCL("LoginGraceTime 30");
+    if (ret == WS_SUCCESS) ret = PCL("MaxStartups 2:50:4");
     if (ret == WS_SUCCESS) ret = PCL("PasswordAuthentication yes");
     /* set to the non-default value so a dropped copy (which would leave the
      * wolfSSHD_ConfigNew default of 1) is caught */
@@ -661,6 +719,12 @@ static int test_ConfigCopy(void)
     }
     if (ret == WS_SUCCESS) {
         if (wolfSSHD_ConfigGetGraceTime(match) != 30)
+            ret = WS_FATAL_ERROR;
+    }
+    if (ret == WS_SUCCESS) {
+        if (wolfSSHD_ConfigGetDropRate(match, 1) != 0 ||
+                wolfSSHD_ConfigGetDropRate(match, 3) != 75 ||
+                wolfSSHD_ConfigGetDropRate(match, 4) != 100)
             ret = WS_FATAL_ERROR;
     }
     if (ret == WS_SUCCESS) {
@@ -6763,6 +6827,7 @@ static int test_ConfigGlobalOnlyOptionsInMatch(void)
     static const GLOBAL_ONLY_VECTOR lines[] = {
         { "wolfSSH_TrustedSystemCAKeys yes", WS_BAD_ARGUMENT },
         { "wolfSSH_TrustedUserCAStore yes", WS_BAD_ARGUMENT },
+        { "MaxStartups 5", WS_BAD_ARGUMENT },
 #ifndef _WIN32
         { "ListenAddress 127.0.0.1", WS_BAD_ARGUMENT },
 #endif

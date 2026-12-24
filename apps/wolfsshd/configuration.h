@@ -121,6 +121,9 @@ byte wolfSSHD_ConfigGetPermitEmptyPw(const WOLFSSHD_CONFIG* conf);
 byte wolfSSHD_ConfigGetPermitRoot(const WOLFSSHD_CONFIG* conf);
 byte wolfSSHD_ConfigGetPrivilegeSeparation(const WOLFSSHD_CONFIG* conf);
 long wolfSSHD_ConfigGetGraceTime(const WOLFSSHD_CONFIG* conf);
+/* Returns the percent chance, 0 to 100, that MaxStartups drops a new connection
+ * while 'startups' others have yet to authenticate. */
+int wolfSSHD_ConfigGetDropRate(const WOLFSSHD_CONFIG* conf, word32 startups);
 byte wolfSSHD_ConfigGetPwAuth(const WOLFSSHD_CONFIG* conf);
 byte wolfSSHD_ConfigGetPubKeyAuth(const WOLFSSHD_CONFIG* conf);
 /* Resolves the configuration for one connection. Every Match block that applies
