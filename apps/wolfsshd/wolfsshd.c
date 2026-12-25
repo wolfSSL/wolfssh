@@ -5558,7 +5558,9 @@ static int SetupConsole(char* inCmd)
             size_t numConv = 0;
 
             WMEMSET(cmd, 0, sizeof(wchar_t) * cmdSz);
-            mbstowcs_s(&numConv, cmd, cmdSz, inCmd, strlen(inCmd));
+            if (mbstowcs_s(&numConv, cmd, cmdSz, inCmd, strlen(inCmd)) != 0) {
+                ret = WS_FATAL_ERROR;
+            }
         }
     }
 
@@ -5567,40 +5569,27 @@ static int SetupConsole(char* inCmd)
         if (CreateProcessW(NULL, cmd,
             NULL, NULL, FALSE, EXTENDED_STARTUPINFO_PRESENT, NULL, NULL,
             &ext.StartupInfo, &processInfo) != TRUE) {
-            /* the return value, once cleanup has run */
-            processState = (DWORD)WS_FATAL_ERROR;
+            ret = WS_FATAL_ERROR;
         }
         else {
-            DWORD ava = 0;
-
             WaitForInputIdle(processInfo.hProcess, 1000);
 
-            do {
-                /* wait indefinitely for console process to exit */
-                if (ava == 0) {
-                    if (WaitForSingleObject(processInfo.hProcess, INFINITE) == WAIT_FAILED) {
-                        break;
-                    }
-                }
+            if (WaitForSingleObject(processInfo.hProcess, INFINITE) !=
+                    WAIT_OBJECT_0 ||
+                GetExitCodeProcess(processInfo.hProcess, &processState) != TRUE) {
+                ret = WS_FATAL_ERROR;
+            }
+            else {
+                DWORD ava;
 
-                /* check if process is still running and give time to drain pipes */
-                if (GetExitCodeProcess(processInfo.hProcess, &processState)
-                    == TRUE) {
-                    if (processState != STILL_ACTIVE) {
-                        Sleep(100); /* give the stdout/stderr of process a
-                                     * little time to write to pipe */
-                        if (PeekNamedPipe(GetStdHandle(STD_OUTPUT_HANDLE), NULL, 0, NULL, &ava, NULL)
-                            == TRUE) {
-                            if (ava > 0) {
-                                /* if data still pending then continue
-                                 * sending it over SSH */
-                                continue;
-                            }
-                        }
-                        break;
-                    }
-                }
-            } while (1);
+                /* Give stdout/stderr time to write to the pipe before
+                 * checking whether there is more data to send over SSH. */
+                do {
+                    Sleep(100);
+                } while (PeekNamedPipe(GetStdHandle(STD_OUTPUT_HANDLE), NULL,
+                    0, NULL, &ava, NULL) == TRUE && ava > 0);
+            }
+            CloseHandle(processInfo.hProcess);
             CloseHandle(processInfo.hThread);
         }
     }
@@ -5618,7 +5607,7 @@ static int SetupConsole(char* inCmd)
         ClosePseudoConsole(pCon);
     }
 
-    return processState;
+    return ret == WS_SUCCESS ? (int)processState : ret;
 }
 #endif /* _WIN32 */
 
