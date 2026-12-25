@@ -94,6 +94,12 @@ jobs:
       timeout-minutes: 2
       run: .\sshd_dash_d_test.ps1 -SshdExe "$env:SSHD_PATH"
 
+    - name: Test wolfsshd console helper exit status on Windows
+      working-directory: ${{ github.workspace }}\wolfssh\apps\wolfsshd\test
+      shell: pwsh
+      timeout-minutes: 2
+      run: .\sshd_exit_status_win_test.ps1 -SshdExe "$env:SSHD_PATH"
+
     - name: Test wolfsshd refuses Match Group on Windows
       working-directory: ${{ github.workspace }}\wolfssh\apps\wolfsshd\test
       shell: pwsh
