@@ -11292,6 +11292,105 @@ static void TestUserAuthPipelinedAfterServiceRequest(void)
     FreeChannelOpenHarness(&harness);
 }
 
+/* Send a message without and with a trailing byte. Only the latter draws a
+ * PROTOCOL_ERROR disconnect, before the message is acted on. */
+static void RunTrailingBytesCase(const char* label, byte msgId,
+        const byte* fields, word32 fieldsSz)
+{
+    ChannelOpenHarness harness;
+    byte payload[128];
+    byte in[256];
+    word32 inSz;
+    word32 payloadSz;
+    int trailing;
+
+    for (trailing = 0; trailing <= 1; trailing++) {
+        payloadSz = AppendData(payload, sizeof(payload), 0, fields, fieldsSz);
+        if (trailing)
+            payloadSz = AppendByte(payload, sizeof(payload), payloadSz, 0);
+        inSz = WrapPacket(msgId, payload, payloadSz, in, sizeof(in));
+
+        ResetAuthCbRecord();
+        InitUserAuthHarness(&harness, in, inSz);
+        wolfSSH_SetUserAuth(harness.ctx, AcceptPasswordUserAuthCb);
+        if (msgId == MSGID_SERVICE_REQUEST) {
+            harness.ssh->acceptState = ACCEPT_KEYED;
+        }
+        else if (msgId == MSGID_KEXDH_INIT) {
+            harness.ssh->acceptState = ACCEPT_SERVER_KEXINIT_SENT;
+            harness.ssh->isKeying |= WOLFSSH_PEER_IS_KEYING;
+            AssertNotNull(harness.ssh->handshake);
+            harness.ssh->handshake->kexId = ID_DH_GROUP14_SHA256;
+            harness.ssh->handshake->expectMsgId = MSGID_KEXDH_INIT;
+        }
+
+        (void)DoReceive(harness.ssh);
+        if (trailing != (harness.ssh->error == WS_PARSE_E)) {
+            Fail(("%s, trailing %d: WS_PARSE_E only if trailing",
+                    label, trailing), ("%d", harness.ssh->error));
+        }
+        if (trailing) {
+            AssertIntEQ(authCbInvoked, 0);
+            AssertIntEQ(harness.ssh->clientState, CLIENT_BEGIN);
+            AssertTrue(harness.io.outSz >= 10);
+            AssertIntEQ(ParseMsgId(harness.io.out, harness.io.outSz),
+                    MSGID_DISCONNECT);
+            AssertIntEQ(ReadUint32(harness.io.out + 6),
+                    WOLFSSH_DISCONNECT_PROTOCOL_ERROR);
+        }
+
+        FreeChannelOpenHarness(&harness);
+    }
+}
+
+static void TestTrailingBytesDisconnect(void)
+{
+    byte fields[128];
+    word32 sz;
+    word32 userSz;
+
+    sz = AppendString(fields, sizeof(fields), 0, "e");
+    RunTrailingBytesCase("KEXDH_INIT", MSGID_KEXDH_INIT, fields, sz);
+
+    sz = AppendString(fields, sizeof(fields), 0, "ssh-userauth");
+    RunTrailingBytesCase("SERVICE_REQUEST", MSGID_SERVICE_REQUEST,
+            fields, sz);
+
+    userSz = AppendString(fields, sizeof(fields), 0, "alice");
+    userSz = AppendString(fields, sizeof(fields), userSz, "ssh-connection");
+
+    sz = AppendString(fields, sizeof(fields), userSz, "password");
+    sz = AppendByte(fields, sizeof(fields), sz, 0);
+    sz = AppendString(fields, sizeof(fields), sz, "pw");
+    RunTrailingBytesCase("password", MSGID_USERAUTH_REQUEST, fields, sz);
+
+    sz = AppendString(fields, sizeof(fields), userSz, "password");
+    sz = AppendByte(fields, sizeof(fields), sz, 1);
+    sz = AppendString(fields, sizeof(fields), sz, "pw");
+    sz = AppendString(fields, sizeof(fields), sz, "new");
+    RunTrailingBytesCase("password change", MSGID_USERAUTH_REQUEST,
+            fields, sz);
+
+#ifndef WOLFSSH_NO_PUBKEY_AUTH
+    sz = AppendString(fields, sizeof(fields), userSz, "publickey");
+    sz = AppendByte(fields, sizeof(fields), sz, 0);
+    sz = AppendString(fields, sizeof(fields), sz, "unknown");
+    sz = AppendString(fields, sizeof(fields), sz, "blob");
+    RunTrailingBytesCase("publickey", MSGID_USERAUTH_REQUEST, fields, sz);
+#endif
+#ifdef WOLFSSH_KEYBOARD_INTERACTIVE
+    sz = AppendString(fields, sizeof(fields), userSz, "keyboard-interactive");
+    sz = AppendString(fields, sizeof(fields), sz, ""); /* language tag */
+    sz = AppendString(fields, sizeof(fields), sz, ""); /* submethods */
+    RunTrailingBytesCase("keyboard-interactive", MSGID_USERAUTH_REQUEST,
+            fields, sz);
+#endif
+#ifdef WOLFSSH_ALLOW_USERAUTH_NONE
+    sz = AppendString(fields, sizeof(fields), userSz, "none");
+    RunTrailingBytesCase("none", MSGID_USERAUTH_REQUEST, fields, sz);
+#endif
+}
+
 #define REGRESS_WIPE_SECRET "Rejected-Secret-17105"
 
 /* Whether the secret sits anywhere in the input buffer's allocation. */
@@ -28091,6 +28190,7 @@ int main(int argc, char** argv)
     TestSameUserRetryAllowed();
     TestUserAuthBeforeServiceRequestDisconnects();
     TestUserAuthPipelinedAfterServiceRequest();
+    TestTrailingBytesDisconnect();
     TestPostAuthUserAuthRequestWiped();
     TestShortPaddingPacketWiped();
     TestPendingUserAuthPacketKept();

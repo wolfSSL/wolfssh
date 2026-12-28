@@ -7826,6 +7826,23 @@ static int SkipGuessedKexMsg(WOLFSSH* ssh, const char* what,
     return 1;
 }
 
+/* Disconnect if a fully parsed message has data past its last field. Call
+ * before acting on the message. */
+static int CheckMsgEnd(WOLFSSH* ssh, word32 len, word32 idx)
+{
+    int ret = WS_SUCCESS;
+
+    if (idx != len) {
+        WLOG(WS_LOG_DEBUG, "Message has %u bytes past its last field",
+                len - idx);
+        (void)SendDisconnect(ssh, WOLFSSH_DISCONNECT_PROTOCOL_ERROR);
+        ret = WS_PARSE_E;
+    }
+
+    return ret;
+}
+
+
 static int DoKexDhInit(WOLFSSH* ssh, byte* buf, word32 len, word32* idx)
 {
     /* First get the length of the MP_INT, and then add in the hash of the
@@ -7860,6 +7877,9 @@ static int DoKexDhInit(WOLFSSH* ssh, byte* buf, word32 len, word32* idx)
         if (eSz > (word32)sizeof(ssh->handshake->e) || eSz == 0)
             ret = WS_PUBKEY_REJECTED_E;
     }
+
+    if (ret == WS_SUCCESS)
+        ret = CheckMsgEnd(ssh, len, begin);
 
     if (ret == WS_SUCCESS) {
         WMEMCPY(ssh->handshake->e, e, eSz);
@@ -10579,6 +10599,8 @@ static int DoServiceRequest(WOLFSSH* ssh,
     int ret;
 
     ret = GetString(name, &nameSz, buf, len, idx);
+    if (ret == WS_SUCCESS)
+        ret = CheckMsgEnd(ssh, len, *idx);
 
     /* Requested service must be 'ssh-userauth' */
     if (ret == WS_SUCCESS) {
@@ -11126,20 +11148,22 @@ static int DoUserAuthRequestPassword(WOLFSSH* ssh, WS_UserAuthData* authData,
     if (ret == WS_SUCCESS)
         ret = GetStringRef(&pw->passwordSz, &pw->password, buf, len, &begin);
 
+    if (ret == WS_SUCCESS && pw->hasNewPassword) {
+        ret = GetStringRef(&pw->newPasswordSz, &pw->newPassword,
+                buf, len, &begin);
+    }
+
+    if (ret == WS_SUCCESS)
+        ret = CheckMsgEnd(ssh, len, begin);
+
     if (ret == WS_SUCCESS) {
         if (pw->hasNewPassword) {
-            /* Password changes are not supported. Parse the new password
-             * field so the message is fully consumed, then reject the
-             * request rather than authenticating with the current password
-             * (RFC 4252 section 8: an expired password MUST NOT be used for
-             * authentication). The userauth callback is not called. */
-            ret = GetStringRef(&pw->newPasswordSz, &pw->newPassword,
-                    buf, len, &begin);
-            if (ret == WS_SUCCESS) {
-                WLOG(WS_LOG_DEBUG,
-                     "DUARPW: rejecting unsupported password change request");
-                authFailure = 1;
-            }
+            /* Password changes are not supported. Reject without calling
+             * the userauth callback: an expired password MUST NOT be used
+             * for authentication, RFC 4252 section 8. */
+            WLOG(WS_LOG_DEBUG,
+                 "DUARPW: rejecting unsupported password change request");
+            authFailure = 1;
         }
         else {
             pw->newPassword = NULL;
@@ -12374,6 +12398,9 @@ static int DoUserAuthRequestPublicKey(WOLFSSH* ssh, WS_UserAuthData* authData,
         ret = GetStringRef(&sigSz, &sig, buf, len, &begin);
     }
     if (ret == WS_SUCCESS) {
+        ret = CheckMsgEnd(ssh, len, begin);
+    }
+    if (ret == WS_SUCCESS) {
         *idx = begin;
     }
 
@@ -13007,7 +13034,14 @@ static int DoUserAuthRequest(WOLFSSH* ssh,
             ret = DoUserAuthRequestPassword(ssh, &authData, buf, len, &begin);
 #ifdef WOLFSSH_KEYBOARD_INTERACTIVE
         else if (authNameId == ID_USERAUTH_KEYBOARD) {
-            ret = SendUserAuthKeyboardRequest(ssh, &authData);
+            /* Skip the language tag and submethods, RFC 4256 section 3.1. */
+            ret = GetSkip(buf, len, &begin);
+            if (ret == WS_SUCCESS)
+                ret = GetSkip(buf, len, &begin);
+            if (ret == WS_SUCCESS)
+                ret = CheckMsgEnd(ssh, len, begin);
+            if (ret == WS_SUCCESS)
+                ret = SendUserAuthKeyboardRequest(ssh, &authData);
         }
 #endif
 #ifndef WOLFSSH_NO_PUBKEY_AUTH
@@ -13018,7 +13052,9 @@ static int DoUserAuthRequest(WOLFSSH* ssh,
 #endif
 #ifdef WOLFSSH_ALLOW_USERAUTH_NONE
         else if (authNameId == ID_NONE) {
-            ret = DoUserAuthRequestNone(ssh, &authData, buf, len, &begin);
+            ret = CheckMsgEnd(ssh, len, begin);
+            if (ret == WS_SUCCESS)
+                ret = DoUserAuthRequestNone(ssh, &authData, buf, len, &begin);
         }
 #endif
         else {

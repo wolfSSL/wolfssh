@@ -15275,6 +15275,14 @@ static word32 BuildAuthMethodRequest(byte* buf, word32 bufSz,
         WMEMCPY(buf + idx, fields[i], fieldSz);
         idx += fieldSz;
     }
+    if (method != NULL && WSTRCMP(method, "keyboard-interactive") == 0) {
+        /* Empty language tag and submethods. */
+        if (idx + 2 * UINT32_SZ > bufSz)
+            return 0;
+        PutU32BE(buf + idx, 0);
+        PutU32BE(buf + idx + UINT32_SZ, 0);
+        idx += 2 * UINT32_SZ;
+    }
     return idx;
 }
 
