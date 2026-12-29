@@ -35,8 +35,8 @@
 extern "C" {
 #endif
 
-#define LIBWOLFSSH_VERSION_STRING "1.6.0"
-#define LIBWOLFSSH_VERSION_HEX 0x01006000
+#define LIBWOLFSSH_VERSION_STRING "1.7.0"
+#define LIBWOLFSSH_VERSION_HEX 0x01007000
 
 #ifdef __cplusplus
 }
