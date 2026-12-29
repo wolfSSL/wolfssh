@@ -1,3 +1,202 @@
+# wolfSSH v1.7.0 (December 31, 2026)
+
+## Notes
+
+- A peer running wolfSSH 1.6.0 or older can be disconnected if its rekey
+  overlaps a channel request, EOF or close; upgrade both ends. (PR 1383)
+- RSA host keys must now be at least 2048 bits (`WOLFSSH_RSA_MIN_KEY_BITS`);
+  a client refuses a server with a shorter one. (PR 1320)
+- `wolfSSH_TriggerKeyExchange()` now only requests a rekey; call
+  `wolfSSH_worker()`, then repeat while `wolfSSH_RekeyPending()`. (PR 1429)
+- SFTP client calls held by a full window or a rekey now report
+  `WS_WINDOW_FULL` or `WS_REKEYING`; retry on those too. (PR 1404)
+- `wolfSSH_stream_read()` and `wolfSSH_worker()` now return `WS_WANT_WRITE`
+  without reading while `WOLFSSH_MAX_OUTPUT_BACKLOG` is exceeded. (PR 1353)
+- `wolfSSH_SFTP_LS()` now returns NULL if it fails partway, and
+  `wolfSSH_SFTP_MKDIR()` sends its attributes (NULL: 0777). (PR 1406, 1368)
+- A refused channel request is now reported as `WS_CHANREQ_FAILED`, not
+  `WS_CHANOPEN_FAILED`. (PR 1427)
+- The `SetAlgoList*()` setters now reject any malformed name, and
+  `wolfSSH_CTX_SetSshProtoIdStr()` a `-` in the version. (PR 1321, 1330)
+- Composite ML-DSA-44 keys are now generated as `ssh-mldsa44-ed25519`, a
+  name wolfSSH 1.6.0 does not recognize. (PR 1428)
+- A client now tries its key first, then keyboard-interactive, then
+  password, so the user auth callback order can change. (PR 1391)
+- A server now refuses key algorithms missing from its accepted list, and
+  passwords and prompts over the "none" cipher. (PR 1355, 1366)
+- A client no longer sends `exit-status`, such as from
+  `wolfSSH_stream_exit()`, and a server ignores one it receives. (PR 1433)
+- A peer's channel open is now refused once 64 channels are open;
+  `WOLFSSH_MAX_CHANNELS` changes the limit. (PR 1369)
+- X.509 chains must now be strictly ordered, each certificate issued by the
+  next, or fail with `WS_CERT_NO_SIGNER_E`. (PR 1338)
+- Use wolfSSL 5.9.4 or later if you rely on X.509 name constraints; older
+  versions apply only the issuing CA's (CVE-2026-89133). (PR 1395, 1399)
+- `wolfSSH_SFTP_SetConfinePath()` now returns `WS_NOT_COMPILED` if symlinks
+  cannot be refused, and `REALPATH` outside the root is denied. (PR 1387)
+- The SFTP server now refuses to rename onto an existing file, or to remove
+  a directory with `REMOVE`; Windows already did. (PR 1333)
+- SCP now refuses directories without `-r` and files not requested, and
+  copies into an existing directory as OpenSSH does. (PR 1405, 1373)
+- wolfSSHd's `ForceCommand` now also denies SCP, and SFTP unless it is a
+  bare `internal-sftp`. Thanks to Ostorlab. (PR 1344)
+- wolfSSHd now denies pty, X11 and agent requests an OpenSSH certificate
+  does not permit; port forwarding is not checked yet. (PR 1392)
+- wolfSSHd now loads every `HostKey` line, up to `WOLFSSH_MAX_PVT_KEYS`; the
+  first key of each type wins, not the last. (PR 1409)
+- wolfSSHd now refuses a config with an over-long line, trailing text after
+  a number, or, on Windows, a `Match Group`. (PR 1344, 1347, 1348)
+- wolfSSHd sessions on Windows now get the user's environment, not the
+  service's; `HOMEDRIVE` and `HOMEPATH` name the profile. (PR 1408)
+- wolfSSHd now holds failed logins to at least 5 to 10 ms; hash all
+  passwords alike, or timing can still tell accounts apart. (PR 1366, 1430)
+- wolfSSHd now drops some new connections once 10 are waiting to log in, and
+  all at 100; tune with `MaxStartups`. (PR 1437)
+- The example clients now refuse a host key that is not in
+  `~/.ssh/known_hosts`; `-Y` accepts any key. (PR 1386)
+- The echoserver now forwards ports only with `-F`, and only to loopback or
+  `-L` destinations. (PR 1336)
+
+## New Features
+
+- Added the `chacha20-poly1305@openssh.com` cipher, first by default while
+  strict KEX is on; `WOLFSSH_NO_CHACHA20_POLY1305` removes it. (PR 1396)
+- Added the `sntrup761x25519-sha512` hybrid key exchange from RFC 9941,
+  behind `--enable-sntrup761`; not for FIPS builds. (PR 1434)
+- Added passphrase-protected OpenSSH private keys, with
+  `--enable-pbkdf-bcrypt`; see `wolfSSH_ReadKey_file_ex()`. (PR 1427)
+- Added the registered `ssh-mldsa44-ed25519` key name, and private-only
+  ML-DSA host keys. (PR 1428, 1277, resolves issues #1420, #1120)
+- Added OpenSSH's `session-bind@openssh.com`, so ssh-agent can enforce
+  destination constraints from `ssh-add -h`. (PR 1435)
+- Added `wolfSSH_ConstantCompare()`, `WS_FWD_CONNECT_E` for failed forwards,
+  and certificate `permit-*` data in user auth. (PR 1337, 1421, 1392)
+- Added wolfSSHd's `ListenAddress` directive, not on Windows, and
+  `MaxStartups`, which defaults to `10:30:100`. (PR 1423, 1437)
+- Added name lists to wolfSSHd's `Match User` and `Match Group`, and
+  combined times such as `1h30m` to `LoginGraceTime`. (PR 1347)
+- Added `SSH_CLIENT`, `SSH_CONNECTION` and `SSH_TTY` to wolfSSHd sessions;
+  not on Windows. (PR 1424)
+- Added C++ compiler support and SFTP benchmarks against OpenSSH, with CI
+  for both and for FIPS Ready. (PR 1317, 784, 1410)
+- Added tests for wolfSSHd login failures, host key types, opens during a
+  rekey, name constraints and SFTP. (PR 1302, 1416, 1419, 1395, 1415)
+
+## Improvements
+
+- Refused channel messages sent to the wrong role, unexpected open replies,
+  and a second shell, exec or subsystem request. (PR 1322, 1315)
+- Rejected negative DH public values, and required `keyCertSign` on
+  self-issued intermediates, from a peer. (PR 1320, 1294)
+- Kept a peer's X.509 intermediates as chain CAs, not trusted roots, with
+  wolfSSL 5.8.4 or later. (PR 1338)
+- Hid the timing of CBC packet checks and shared secret padding, and the
+  length of passwords the client sends. (PR 1281, 1283, 1366)
+- Wiped key exchange, channel, agent and SCP buffers, and read secret files
+  unbuffered. (PR 1275, 1323, 1358, 1367, 1370, 1376, 1365)
+- Wiped passwords and keys in wolfSSHd, the clients and the examples, and
+  masked control bytes in server prompts. (PR 1341, 1339, 1340, 1349)
+- Tightened MAC and `MAX_KEX_KEY_SZ` build checks, boolean decoding and
+  OpenSSH private key padding checks. (PR 1284, 1412, 1351)
+- Kept the specific error code when a public key user auth check fails. (PR
+  1350)
+- Received SCP files relative to a per-session directory descriptor, closing
+  a symlink race and a shared working directory. (PR 1306)
+- Bounded SFTP replies and `READDIR` entries (`WOLFSSH_MAX_SFTP_READDIR`),
+  and matched replies to request IDs. (PR 1334, 1332, 1335)
+- Hardened wolfSSHd's PID file and login shell handling, and port parsing in
+  the client tools. (PR 1326)
+- Made the `wolfssh` client treat known hosts as `StrictHostKeyChecking=ask`
+  does. (PR 1385)
+- Limited the echoserver to one forward per session, and ran its shell as
+  the logged-in user when started as root. (PR 1377, 1378, 1379)
+- Half closed and drained the socket at shutdown in the examples and apps.
+  (PR 1305)
+- Cleaned up static analysis findings, comments and dead code. (PR 1311,
+  1357, 1398, 1422, 1300, 1301, 1352, 1393, CID 656509, 661741-661751)
+- Improved CI packaging and runners, and the diagnostics kept when a test
+  fails. (PR 1293, 1394, 1356, 1324, 1288, 1312)
+- Added a cipher table to the README, and updated the Zephyr and SBOM checks
+  for current wolfSSL. (PR 1407, 1342, 1382, 1402)
+
+## Fixes
+
+- Fixed the client accepting an ECDSA host key as an RSA key, which could
+  let an attacker impersonate the server. (PR 1320, 1386)
+- Fixed wolfSSHd accepting a password with an embedded NUL, which could
+  bypass `PermitEmptyPasswords no`. (PR 1329)
+- Fixed the client accepting a user auth success before it had sent a
+  request. Thanks to LCBH. (PR 1290, resolves issue #1285)
+- Fixed answering unrequested keyboard-interactive prompts, which could leak
+  the password, and accepting such replies. (PR 1307, 1361)
+- Fixed wolfSSHd's auth method list revealing whether an account exists.
+  Thanks to Ostorlab. (PR 1343)
+- Fixed a missing wolfSSHd user failing faster than a real one. Thanks to
+  Yuqi Qiu and Xiang Li, Nankai University (AOSP Lab). (PR 1430)
+- Fixed both sides sending channel messages inside their own rekey window.
+  Thanks to Lumberj3ck. (PR 1383, resolves issue #1381)
+- Fixed accepting an all-zero X25519 shared secret with wolfSSL before
+  5.9.2. Thanks to Gyorgy Bolyki, Magrathean UK Ltd. (PR 1418)
+- Fixed accepting a reused live channel id, and echoserver replies to failed
+  forwards. Thanks to Zhiyuan Wu, Southeast University. (PR 1417, 1421)
+- Fixed the `wolfssh` client calling a known host unknown when its key type
+  changed. Thanks to Ostorlab. (PR 1345)
+- Fixed answering user auth before the service request, and key auth without
+  `server-sig-algs`. (PR 1292, 1291, resolves issues #1287, #1286)
+- Fixed `ssh-rsa` host key verification with wolfSSL 5.9.2 and later. (PR
+  1359)
+- Fixed guessed key exchange packets, a second `KEXINIT` within one key
+  exchange, and a rekey after a failed packet. (PR 1319, 1354, 1279)
+- Fixed a NULL highwater callback disabling rekeying, and a callback's
+  result being read as a byte count. (PR 1396, 1397, CID 662152)
+- Fixed secret sizes and algorithm choice in the ML-KEM hybrids, and freeing
+  uninitialized keys on early failure. (PR 1282, 1362)
+- Fixed losing unread data when a channel closes during a key exchange, and
+  sends reporting data as taken when none was. (PR 1432, 1318)
+- Fixed `WS_WANT_WRITE` with no output queued, a spin on an empty receive,
+  and a missed abort on send. (PR 1404, 1360, resolves issue #1401)
+- Fixed the `wolfSSH_SendIgnore()` payload, `wolfSSH_GetText()` output, and
+  zero-byte allocations for `UINT32_MAX`. (PR 1368, 1364)
+- Fixed `wolfSSH_ReadKey_file()` matching key types anywhere in the file.
+  (PR 1363)
+- Fixed RSA user auth through ssh-agent, which had never worked, partial
+  agent I/O, and echoserver agent forwarding. (PR 1296, 1308, 1336)
+- Fixed SFTP requests refused without a reply, and SFTP client state after a
+  failed negotiation. (PR 1372, 1298, 1371)
+- Fixed SFTP transfers leaving remote handles open on failure, and an upload
+  reporting success after a local read error. (PR 1327)
+- Fixed an SFTP `RMDIR` of an empty path removing the start directory. (PR
+  1403, resolves issue #1400)
+- Fixed SCP option and record parsing, and skipped special files and files
+  of 4 GiB or more with a warning; the transfer then fails. (PR 1373)
+- Fixed SCP stalls on empty data, names with a newline, metadata without a
+  filesystem, and skipped entries on Windows. (PR 1405, 1374, 1375)
+- Fixed wolfSSHd losing output when a command exits or a channel closes, or
+  waiting on one that ignores `SIGINT`. (PR 1314, 1276)
+- Fixed wolfSSHd ending when it cannot fork, and wrong exit statuses from
+  startup, shells and the Windows helper. (PR 1328, 1341, 1436)
+- Fixed wolfSSHd's `Include` wildcards, `none` as a path, and over-long
+  config lines being partly applied. (PR 1347, 1348, 1344)
+- Fixed where wolfSSHd starts SCP sessions, except on Windows, and a "closed
+  by remote host" message in OpenSSH clients. (PR 1341, 1411)
+- Fixed wolfSSHd `--with-pam` builds, though PAM passwords are still
+  refused, and a leak in Windows logons. (PR 1389)
+- Fixed erase and color sequences in the Windows console. (PR 1390)
+- Fixed the clients losing data on short sends and writes, and spinning on a
+  drop during a rekey. (PR 1280, 1309, 1397, CID 662153)
+- Fixed portfwd and the TPM examples losing data, and portfwd running on
+  after its session ends. (PR 1388)
+- Fixed the SFTP example client matching commands anywhere in the line, so
+  `rm getlog` fetched a file. (PR 1406)
+- Fixed ECDSA key generation and ML-KEM selection with a FIPS wolfSSL, and
+  private-only Ed25519 keys before wolfSSL 5.9.0. (PR 1410)
+- Fixed builds with no terminal support, one role only, some DH key
+  exchanges, or no ML-DSA level. (PR 1431, 1313, 1413, 1289)
+- Fixed the Windows API test build, and several test failures. (PR 1304,
+  1316, 1325, 1384, 1414, 1425)
+
+---
+
 # wolfSSH v1.6.0 (October 6, 2026)
 
 ## Vulnerabilities
