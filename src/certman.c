@@ -84,6 +84,10 @@
 
 #ifdef WOLFSSH_CERTS
 
+#ifdef WOLFCRYPT_ONLY
+    #error "WOLFSSH_CERTS needs the wolfSSL certificate manager, which WOLFCRYPT_ONLY (--enable-cryptonly) leaves out"
+#endif
+
 /* configure warns on its own and builds with -Werror */
 #if defined(WOLFSSH_CERTS_OLD_NAME_CONSTRAINTS) && !defined(HAVE_CONFIG_H)
     #ifdef _MSC_VER

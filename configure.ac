@@ -376,7 +376,10 @@ AC_ARG_ENABLE([distro],
 AS_IF([test "x$ENABLED_DISTRO" = "xyes"],
       [ENABLED_ALL=yes; enable_shared=yes; enable_static=yes])
 AS_IF([test "x$ENABLED_ALL" = "xyes"],
-      [ENABLED_KEYGEN=yes; ENABLED_SNTRUP761=yes; ENABLED_SCP=yes; ENABLED_SFTP=yes; ENABLED_FWD=yes; ENABLED_SHELL=yes; ENABLED_AGENT=yes; ENABLED_SSHD=yes; ENABLED_SSHCLIENT=yes; ENABLED_CERTS=yes; ENABLED_KEYBOARD_INTERACTIVE=yes; ENABLED_PBKDF_BCRYPT=yes])
+      [ENABLED_KEYGEN=yes; ENABLED_SNTRUP761=yes; ENABLED_SCP=yes; ENABLED_SFTP=yes; ENABLED_FWD=yes; ENABLED_SHELL=yes; ENABLED_AGENT=yes; ENABLED_SSHD=yes; ENABLED_SSHCLIENT=yes; ENABLED_KEYBOARD_INTERACTIVE=yes; ENABLED_PBKDF_BCRYPT=yes])
+# Certs need more of wolfSSL than the rest, so --disable-certs opts out.
+AS_IF([test "x$ENABLED_ALL" = "xyes" && test "x$enable_certs" != "xno"],
+      [ENABLED_CERTS=yes])
 
 # The apps need the side of the library they run on. Asking for one outright
 # without its side is an error; getting it from --enable-all only drops it.
@@ -486,6 +489,22 @@ AS_IF([test "x$ENABLED_AGENT" = "xyes"],
       [AM_CPPFLAGS="$AM_CPPFLAGS -DWOLFSSH_AGENT"])
 AS_IF([test "x$ENABLED_CERTS" = "xyes"],
       [AM_CPPFLAGS="$AM_CPPFLAGS -DWOLFSSH_CERTS"])
+
+# The wolfSSL certificate manager is left out of wolfCrypt-only builds.
+AS_IF([test "x$ENABLED_CERTS" = "xyes"],[
+  AC_MSG_CHECKING([whether wolfSSL provides the certificate manager])
+  AC_COMPILE_IFELSE(
+    [AC_LANG_PROGRAM([[#ifdef WOLFSSL_USER_SETTINGS
+                       #include <wolfssl/wolfcrypt/settings.h>
+                       #else
+                       #include <wolfssl/options.h>
+                       #endif]],
+                     [[#ifndef WOLFCRYPT_ONLY
+                       #error "not a wolfCrypt-only build"
+                       #endif]])],
+    [AC_MSG_RESULT([no])
+     AC_MSG_ERROR([X.509 cert support (--enable-certs, implied by --enable-all) needs the wolfSSL certificate manager, which wolfSSL built with --enable-cryptonly leaves out. Rebuild wolfSSL without --enable-cryptonly, or configure wolfSSH with --disable-certs.])],
+    [AC_MSG_RESULT([yes])])])
 
 # wolfSSL before 5.9.4 skips ancestor name constraints (CVE-2026-89133).
 CERTS_OLD_WOLFSSL=no
