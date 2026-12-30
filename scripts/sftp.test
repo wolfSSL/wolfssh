@@ -5,6 +5,8 @@
 no_pid=-1
 server_pid="$no_pid"
 ready_file="$PWD/wolfssh_sftp_ready$$"
+# Files from the source tree, which differs from PWD in a VPATH build
+src_dir=$(cd "${srcdir:-.}" && pwd)
 nonblockingOnly=0
 
 [ ! -x ./examples/sftpclient/wolfsftp ] && echo && echo "wolfSFTP client doesn't exist" && exit 1
@@ -153,7 +155,7 @@ if [ "$nonblockingOnly" = 0 ]; then
     ./examples/echoserver/echoserver -H -N -1 -R "$ready_file" &
     server_pid=$!
     create_port
-    ./examples/sftpclient/wolfsftp -Y -N -u jill -P upthehill -p "$port" -g -r "$PWD/README.md-2" -l "$PWD/README.md"
+    ./examples/sftpclient/wolfsftp -Y -N -u jill -P upthehill -p "$port" -g -r "$PWD/README.md-2" -l "$src_dir/README.md"
     RESULT=$?
     remove_ready_file
     rm -f "$PWD/README.md-2"
