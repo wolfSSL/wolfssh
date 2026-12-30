@@ -58,6 +58,15 @@ typedef struct {
 /* Output of the last command. lls in keys/ lists about 1.9 KB. */
 static char inBuf[4096] = {0};
 
+/* The regular file the commands put and get. The Zephyr harness writes
+ * its own into the default directory; elsewhere wolfSSH_SftpTest() writes
+ * one into the working directory, which need not be the source tree. */
+#ifdef WOLFSSH_ZEPHYR
+    #define SFTP_TEST_FILE "configure.ac"
+#else
+    #define SFTP_TEST_FILE "sftp-test-src.txt"
+#endif
+
 /* check that pwd output ends in /a */
 static int checkPwdInA(void)
 {
@@ -131,10 +140,10 @@ static int checkLsEmpty(void)
 }
 
 /* check that ls output contains a specific file */
-static int checkLsHasConfigureAc(void)
+static int checkLsHasTestFile(void)
 {
-    if (WSTRNSTR(inBuf, "configure.ac", sizeof(inBuf)) == NULL) {
-        fprintf(stderr, "configure.ac not found in %s\n", inBuf);
+    if (WSTRNSTR(inBuf, SFTP_TEST_FILE, sizeof(inBuf)) == NULL) {
+        fprintf(stderr, SFTP_TEST_FILE " not found in %s\n", inBuf);
         return 1;
     }
     return 0;
@@ -322,12 +331,12 @@ static int checkNotSupported(void)
 #endif /* NO_WOLFSSH_DIR || WOLFSSH_FATFS */
 
 #if !defined(NO_WOLFSSH_DIR) && !defined(WOLFSSH_FATFS)
-static int checkLlsHasConfigureAc(void)
+static int checkLlsHasTestFile(void)
 {
-    if (WSTRNSTR(inBuf, "configure.ac",
+    if (WSTRNSTR(inBuf, SFTP_TEST_FILE,
             sizeof(inBuf)) == NULL) {
         fprintf(stderr,
-            "lls: configure.ac not found in %s\n", inBuf);
+            "lls: " SFTP_TEST_FILE " not found in %s\n", inBuf);
         return 1;
     }
     return 0;
@@ -361,13 +370,13 @@ static int checkLlsInKeys(void)
     return 0;
 }
 
-/* after lcd back to .., lls should show project root files */
+/* after lcd back to .., lls should show the test file again */
 static int checkLlsBackToRoot(void)
 {
-    if (WSTRNSTR(inBuf, "configure.ac",
+    if (WSTRNSTR(inBuf, SFTP_TEST_FILE,
             sizeof(inBuf)) == NULL) {
         fprintf(stderr,
-            "lls: configure.ac not found after lcd ..\n");
+            "lls: " SFTP_TEST_FILE " not found after lcd ..\n");
         return 1;
     }
     return 0;
@@ -383,7 +392,7 @@ static const SftpTestCmd cmds[] = {
      * so they are portable across all platforms (Windows,
      * Zephyr, POSIX). Failures are silently ignored since
      * the files may not exist. */
-    { "rm a/configure.ac", NULL },
+    { "rm a/" SFTP_TEST_FILE, NULL },
     { "rmdir a/crlf",   NULL },
     { "rmdir a",        NULL },
     { "rm test-get",           NULL },
@@ -418,18 +427,18 @@ static const SftpTestCmd cmds[] = {
     { "rmdir crlf\r",   NULL },
     { "ls",             checkLsEmpty },
 #ifdef WOLFSSH_ZEPHYR
-    { "put " CONFIG_WOLFSSH_SFTP_DEFAULT_DIR "/configure.ac", NULL },
+    { "put " CONFIG_WOLFSSH_SFTP_DEFAULT_DIR "/" SFTP_TEST_FILE, NULL },
 #else
-    { "put configure.ac", NULL },
+    { "put " SFTP_TEST_FILE, NULL },
 #endif
-    { "ls",             checkLsHasConfigureAc },
+    { "ls",             checkLsHasTestFile },
 #ifdef WOLFSSH_ZEPHYR
-    { "get configure.ac "
+    { "get " SFTP_TEST_FILE " "
       CONFIG_WOLFSSH_SFTP_DEFAULT_DIR "/test-get", NULL },
 #else
-    { "get configure.ac test-get", NULL },
+    { "get " SFTP_TEST_FILE " test-get", NULL },
 #endif
-    { "rm configure.ac", NULL },
+    { "rm " SFTP_TEST_FILE, NULL },
     { "cd ../",         NULL },
     { "ls",             checkLsHasTestGet },
     { "rename test-get test-get-2", NULL },
@@ -496,7 +505,7 @@ static const SftpTestCmd cmds[] = {
     { "ls -s",          checkLsSize },
     { "cd /nonexistent_path_xyz", checkCdNonexistent },
 #if !defined(NO_WOLFSSH_DIR) && !defined(WOLFSSH_FATFS)
-    { "lls",            checkLlsHasConfigureAc },
+    { "lls",            checkLlsHasTestFile },
 #else
     { "lls",            checkNotSupported },
 #endif
@@ -667,12 +676,12 @@ typedef struct {
 static const SftpOutFail outFails[] = {
     { "creat 0644 " OUTFAIL_MISSING "/f", 0, "Unable to create file" },
     { "mkdir " OUTFAIL_MISSING "/d",      0, "Error writing directory" },
-    { "get configure.ac " OUTFAIL_FILE,   0, "fetching" },
-    { "get configure.ac " OUTFAIL_FILE,   1, "\n" },
+    { "get " SFTP_TEST_FILE " " OUTFAIL_FILE,   0, "fetching" },
+    { "get " SFTP_TEST_FILE " " OUTFAIL_FILE,   1, "\n" },
     { "get keys " OUTFAIL_FILE,           1, "Not a regular file" },
     { "get keys " OUTFAIL_FILE,           2, "Error getting file" },
-    { "put configure.ac " OUTFAIL_FILE,   0, "pushing" },
-    { "put configure.ac " OUTFAIL_FILE,   1, "\n" },
+    { "put " SFTP_TEST_FILE " " OUTFAIL_FILE,   0, "pushing" },
+    { "put " SFTP_TEST_FILE " " OUTFAIL_FILE,   1, "\n" },
 #ifndef USE_WINDOWS_API
     /* a Windows PUT does not check the local file type */
     { "put keys " OUTFAIL_FILE,           1, "Not a regular file" },
@@ -750,6 +759,28 @@ static void sftpOutFailTest(void)
 #endif /* !WOLFSSH_ZEPHYR */
 
 
+#ifndef WOLFSSH_ZEPHYR
+/* write SFTP_TEST_FILE into the working directory for the commands */
+static void sftpWriteTestFile(void)
+{
+    static const char text[] = "wolfSSH SFTP test file\n";
+    WFILE* fp = NULL;
+    word32 sz = (word32)WSTRLEN(text);
+
+    if (WFOPEN(NULL, &fp, SFTP_TEST_FILE, "wb") != 0 || fp == NULL) {
+        fprintf(stderr, "unable to create %s\n", SFTP_TEST_FILE);
+        exit(1);
+    }
+    if (WFWRITE(NULL, text, 1, sz, fp) != sz) {
+        fprintf(stderr, "unable to write %s\n", SFTP_TEST_FILE);
+        WFCLOSE(NULL, fp);
+        exit(1);
+    }
+    WFCLOSE(NULL, fp);
+}
+#endif /* !WOLFSSH_ZEPHYR */
+
+
 /* test SFTP commands, if flag is set to 1 then use non blocking
  * return 0 on success */
 int wolfSSH_SftpTest(int flag)
@@ -772,6 +803,10 @@ int wolfSSH_SftpTest(int flag)
     callerUmask = umask(SFTP_TEST_UMASK);
 #endif
 
+#ifndef WOLFSSH_ZEPHYR
+    sftpWriteTestFile();
+#endif
+
     (void)sftpRunSession(flag, commandCb);
 
 #ifndef WOLFSSH_ZEPHYR
@@ -779,6 +814,7 @@ int wolfSSH_SftpTest(int flag)
     if (!flag) {
         sftpOutFailTest();
     }
+    (void)WREMOVE(NULL, SFTP_TEST_FILE);
 #endif
 
     wolfSSH_Cleanup();
