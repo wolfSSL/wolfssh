@@ -5547,6 +5547,98 @@ static void TestClientBannerBehindServiceAccept(void)
 }
 
 
+static int hostKeyCbCount;
+
+static int CountRejectHostKeyCb(const byte* pubKey, word32 pubKeySz,
+        void* ctx)
+{
+    (void)pubKey;
+    (void)pubKeySz;
+    (void)ctx;
+    hostKeyCbCount++;
+    return -1;
+}
+
+/* The client side of RunTrailingBytesCase(). A kexId of ID_NONE is for a
+ * message outside of the key exchange. */
+static void RunTrailingBytesClientCase(const char* label, byte msgId,
+        byte kexId, const byte* fields, word32 fieldsSz)
+{
+    ChannelOpenHarness harness;
+    byte payload[128];
+    byte in[256];
+    word32 inSz;
+    word32 payloadSz;
+    int trailing;
+
+    for (trailing = 0; trailing <= 1; trailing++) {
+        payloadSz = AppendData(payload, sizeof(payload), 0, fields, fieldsSz);
+        if (trailing)
+            payloadSz = AppendByte(payload, sizeof(payload), payloadSz, 0);
+        inSz = WrapPacket(msgId, payload, payloadSz, in, sizeof(in));
+
+        hostKeyCbCount = 0;
+        InitChannelOpenHarnessClient(&harness, in, inSz);
+        wolfSSH_CTX_SetPublicKeyCheck(harness.ctx, CountRejectHostKeyCb);
+        harness.ssh->serverState = SERVER_KEXINIT_DONE;
+        if (kexId == ID_NONE) {
+            harness.ssh->connectState = CONNECT_CLIENT_USERAUTH_REQUEST_SENT;
+        }
+        else {
+            harness.ssh->connectState = CONNECT_CLIENT_KEXDH_INIT_SENT;
+            harness.ssh->isKeying |= WOLFSSH_PEER_IS_KEYING;
+            AssertNotNull(harness.ssh->handshake);
+            harness.ssh->handshake->kexId = kexId;
+            harness.ssh->handshake->expectMsgId = msgId;
+        }
+
+        (void)DoReceive(harness.ssh);
+        if (trailing != (harness.ssh->error == WS_PARSE_E)) {
+            Fail(("%s, trailing %d: WS_PARSE_E only if trailing",
+                    label, trailing), ("%d", harness.ssh->error));
+        }
+        if (trailing) {
+            AssertIntEQ(hostKeyCbCount, 0);
+            AssertIntEQ(harness.ssh->serverState, SERVER_KEXINIT_DONE);
+            AssertTrue(harness.io.outSz >= 10);
+            AssertIntEQ(ParseMsgId(harness.io.out, harness.io.outSz),
+                    MSGID_DISCONNECT);
+            AssertIntEQ(ReadUint32(harness.io.out + 6),
+                    WOLFSSH_DISCONNECT_PROTOCOL_ERROR);
+        }
+        else if (msgId == MSGID_KEXDH_REPLY && kexId != ID_DH_GEX_SHA256) {
+            AssertIntEQ(hostKeyCbCount, 1);
+        }
+
+        FreeChannelOpenHarness(&harness);
+    }
+}
+
+static void TestTrailingBytesDisconnectClient(void)
+{
+    byte fields[128];
+    word32 sz;
+
+    sz = AppendString(fields, sizeof(fields), 0, "ssh-userauth");
+    RunTrailingBytesClientCase("SERVICE_ACCEPT", MSGID_SERVICE_ACCEPT,
+            ID_NONE, fields, sz);
+
+    sz = AppendString(fields, sizeof(fields), 0, "host key");
+    sz = AppendString(fields, sizeof(fields), sz, "f");
+    sz = AppendString(fields, sizeof(fields), sz, "signature");
+    RunTrailingBytesClientCase("KEXDH_REPLY", MSGID_KEXDH_REPLY,
+            ID_DH_GROUP14_SHA256, fields, sz);
+
+#ifndef WOLFSSH_NO_DH_GEX_SHA256
+    /* Too small a prime, so the good group ends in an error too. */
+    sz = AppendString(fields, sizeof(fields), 0, "p");
+    sz = AppendString(fields, sizeof(fields), sz, "g");
+    RunTrailingBytesClientCase("KEXDH_GEX_GROUP", MSGID_KEXDH_GEX_GROUP,
+            ID_DH_GEX_SHA256, fields, sz);
+#endif
+}
+
+
 /* The keyboard-interactive INFO_RESPONSE only ever goes to a server, so the
  * client refuses it in every state, the auth window included. */
 static void TestClientInfoResponseNeverAllowed(WOLFSSH* ssh)
@@ -11323,6 +11415,20 @@ static void RunTrailingBytesCase(const char* label, byte msgId,
             harness.ssh->handshake->kexId = ID_DH_GROUP14_SHA256;
             harness.ssh->handshake->expectMsgId = MSGID_KEXDH_INIT;
         }
+        else if (msgId == MSGID_KEXDH_GEX_REQUEST) {
+            harness.ssh->acceptState = ACCEPT_SERVER_KEXINIT_SENT;
+            harness.ssh->isKeying |= WOLFSSH_PEER_IS_KEYING;
+            AssertNotNull(harness.ssh->handshake);
+            harness.ssh->handshake->kexId = ID_DH_GEX_SHA256;
+            harness.ssh->handshake->expectMsgId = MSGID_KEXDH_GEX_REQUEST;
+        }
+#ifdef WOLFSSH_KEYBOARD_INTERACTIVE
+        else if (msgId == MSGID_USERAUTH_INFO_RESPONSE) {
+            harness.ssh->authId = ID_USERAUTH_KEYBOARD;
+            harness.ssh->kbAuth.promptCount = 1;
+            harness.ssh->kbSetupPending = 1;
+        }
+#endif
 
         (void)DoReceive(harness.ssh);
         if (trailing != (harness.ssh->error == WS_PARSE_E)) {
@@ -11356,6 +11462,15 @@ static void TestTrailingBytesDisconnect(void)
     RunTrailingBytesCase("SERVICE_REQUEST", MSGID_SERVICE_REQUEST,
             fields, sz);
 
+#ifndef WOLFSSH_NO_DH_GEX_SHA256
+    /* No group is this small, so the good request ends in an error too. */
+    sz = AppendUint32(fields, sizeof(fields), 0, 512);
+    sz = AppendUint32(fields, sizeof(fields), sz, 512);
+    sz = AppendUint32(fields, sizeof(fields), sz, 512);
+    RunTrailingBytesCase("KEXDH_GEX_REQUEST", MSGID_KEXDH_GEX_REQUEST,
+            fields, sz);
+#endif
+
     userSz = AppendString(fields, sizeof(fields), 0, "alice");
     userSz = AppendString(fields, sizeof(fields), userSz, "ssh-connection");
 
@@ -11383,6 +11498,11 @@ static void TestTrailingBytesDisconnect(void)
     sz = AppendString(fields, sizeof(fields), sz, ""); /* language tag */
     sz = AppendString(fields, sizeof(fields), sz, ""); /* submethods */
     RunTrailingBytesCase("keyboard-interactive", MSGID_USERAUTH_REQUEST,
+            fields, sz);
+
+    sz = AppendUint32(fields, sizeof(fields), 0, 1);
+    sz = AppendString(fields, sizeof(fields), sz, "answer");
+    RunTrailingBytesCase("INFO_RESPONSE", MSGID_USERAUTH_INFO_RESPONSE,
             fields, sz);
 #endif
 #ifdef WOLFSSH_ALLOW_USERAUTH_NONE
@@ -28059,6 +28179,7 @@ int main(int argc, char** argv)
     TestClientKbRequestSizing();
 #endif
     TestClientBannerBehindServiceAccept();
+    TestTrailingBytesDisconnectClient();
     TestChannelOpenRejectedBeforeKex(CONNECT_CLIENT_KEXINIT_SENT);
     TestChannelOpenRejectedBeforeKex(CONNECT_CLIENT_KEXDH_INIT_SENT);
     TestSessionOnClientSendsOpenFail();

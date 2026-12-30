@@ -9497,6 +9497,17 @@ static int DoKexDhReply(WOLFSSH* ssh, byte* buf, word32 len, word32* idx)
     }
 
     if (ret == WS_SUCCESS) {
+        /* Walk the host key, f, and signature so the end is checked before
+         * the host key callback. The parse below reports a bad length. */
+        begin = *idx;
+        if (GetSkip(buf, len, &begin) == WS_SUCCESS
+                && GetSkip(buf, len, &begin) == WS_SUCCESS
+                && GetSkip(buf, len, &begin) == WS_SUCCESS) {
+            ret = CheckMsgEnd(ssh, len, begin);
+        }
+    }
+
+    if (ret == WS_SUCCESS) {
         begin = *idx;
         ret = GetUint32(&pubKeySz, buf, len, &begin);
         if (ret == WS_SUCCESS && (pubKeySz > len - LENGTH_SZ - begin )) {
@@ -10143,6 +10154,9 @@ static int DoKexDhGexRequest(WOLFSSH* ssh,
         ret = GetUint32(&ssh->handshake->dhGexMaxSz, buf, len, &begin);
     }
 
+    if (ret == WS_SUCCESS)
+        ret = CheckMsgEnd(ssh, len, begin);
+
     if (ret == WS_SUCCESS) {
         WLOG(WS_LOG_INFO, "  min = %u, preferred = %u, max = %u",
                 ssh->handshake->dhGexMinSz,
@@ -10319,6 +10333,9 @@ static int DoKexDhGexGroup(WOLFSSH* ssh,
 
     if (ret == WS_SUCCESS)
         ret = GetMpint(&generatorSz, &generator, buf, len, &begin);
+
+    if (ret == WS_SUCCESS)
+        ret = CheckMsgEnd(ssh, len, begin);
 
     if (ret == WS_SUCCESS) {
         /* Enforce the floor on accept as well as on select, so a server can't
@@ -10633,6 +10650,8 @@ static int DoServiceAccept(WOLFSSH* ssh,
     int ret;
 
     ret = GetString(name, &nameSz, buf, len, idx);
+    if (ret == WS_SUCCESS)
+        ret = CheckMsgEnd(ssh, len, *idx);
 
     /* Accepted service must be 'ssh-userauth' */
     if (ret == WS_SUCCESS) {
@@ -11034,6 +11053,9 @@ static int DoUserAuthInfoResponse(WOLFSSH* ssh,
             }
         }
     }
+
+    if (ret == WS_SUCCESS)
+        ret = CheckMsgEnd(ssh, len, begin);
 
     if (ret == WS_SUCCESS) {
         if (ssh->ctx->userAuthCb != NULL) {
