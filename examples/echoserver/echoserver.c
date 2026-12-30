@@ -290,6 +290,9 @@ static byte find_char(const byte* str, const byte* buf, word32 bufSz)
 
 static int dump_stats(thread_ctx_t* ctx)
 {
+    int ret;
+    int error;
+    int savedError;
     word32 statsSz;
     word32 txCount, rxCount, seq, peerSeq;
 
@@ -303,7 +306,21 @@ static int dump_stats(thread_ctx_t* ctx)
     statsSz = (word32)WSTRLEN(ctx->statsBuffer);
 
     fprintf(stderr, "%s", ctx->statsBuffer);
-    return wolfSSH_stream_send(ctx->ssh, (byte*)ctx->statsBuffer, statsSz);
+    savedError = ctx->ssh->error;
+    ret = wolfSSH_stream_send(ctx->ssh, (byte*)ctx->statsBuffer, statsSz);
+    if (ret <= 0) {
+        error = wolfSSH_get_error(ctx->ssh);
+        /* The peer misses this report, which is no reason to disconnect. */
+        if (error == WS_REKEYING || error == WS_WINDOW_FULL) {
+            ctx->ssh->error = savedError;
+            ret = (int)statsSz;
+        }
+        else if (error == WS_WANT_WRITE) {
+            ret = (int)statsSz;
+        }
+    }
+
+    return ret;
 }
 
 
@@ -1667,6 +1684,11 @@ static int ssh_worker(thread_ctx_t* threadCtx)
     /* Without a shell there is no child to outlive the peer's EOF, and the
      * read path echoes unconditionally. */
     int echoOnly = 1;
+#ifdef WOLFSSH_SHELL
+    /* The pty has given up all its output, and it takes no more input. */
+    int shellDry = 0;
+    int shellInputDone = 0;
+#endif
 #ifdef WOLFSSH_AGENT
     int agentOpened = 0;
 #endif
@@ -1731,13 +1753,35 @@ static int ssh_worker(thread_ctx_t* threadCtx)
 
         ChildRunning = 1;
 
-        while (ChildRunning) {
+        for (;;) {
             fd_set readFds;
             fd_set writeFds;
+            struct timeval* waitTime = NULL;
+        #ifdef WOLFSSH_SHELL
+            struct timeval noWait;
+            int shellExited;
+        #endif
             int writable;
             int writeArmed;
             WS_SOCKET_T maxFd;
             int cnt_r;
+
+            #ifdef WOLFSSH_SHELL
+            /* A shell's exit is not the end of its output: a rekey or a full
+             * window can still be holding it back. Sampled ahead of the
+             * select, so an idle pty after it has nothing more to give. */
+            shellExited = !ChildRunning;
+            if (!echoOnly && threadCtx->shellCtx.appFd >= 0) {
+                if (shellDry && app_staged(&threadCtx->shellCtx) == 0
+                        && !wolfSSH_OutputPending(ssh)) {
+                    break;
+                }
+            }
+            else
+            #endif
+            if (!ChildRunning) {
+                break;
+            }
 
             FD_ZERO(&readFds);
             FD_SET(sshFd, &readFds);
@@ -1779,9 +1823,15 @@ static int ssh_worker(thread_ctx_t* threadCtx)
             #ifdef WOLFSSH_SHELL
             if (threadCtx->shellCtx.state == APP_STATE_CONNECTED
                     && threadCtx->shellCtx.appFd >= 0) {
-                if (app_staged(&threadCtx->shellCtx) == 0)
+                if (!shellDry && app_staged(&threadCtx->shellCtx) == 0) {
                     FD_SET(threadCtx->shellCtx.appFd, &readFds);
-                if (app_fd_staged(&threadCtx->shellCtx) > 0) {
+                    if (shellExited) {
+                        WMEMSET(&noWait, 0, sizeof(noWait));
+                        waitTime = &noWait;
+                    }
+                }
+                if (!shellInputDone
+                        && app_fd_staged(&threadCtx->shellCtx) > 0) {
                     FD_SET(threadCtx->shellCtx.appFd, &writeFds);
                     writeArmed = 1;
                 }
@@ -1832,10 +1882,19 @@ static int ssh_worker(thread_ctx_t* threadCtx)
             #endif /* WOLFSSH_FWD */
 
             rc = select((int)maxFd + 1, &readFds,
-                    writeArmed ? &writeFds : NULL, NULL, NULL);
+                    writeArmed ? &writeFds : NULL, NULL, waitTime);
             if (rc == -1) {
+                if (SOCKET_ERRNO == SOCKET_EINTR) {
+                    continue;
+                }
                 break;
             }
+            #ifdef WOLFSSH_SHELL
+            if (waitTime != NULL
+                    && !FD_ISSET(threadCtx->shellCtx.appFd, &readFds)) {
+                shellDry = 1;
+            }
+            #endif
             writable = wantWrite && FD_ISSET(sshFd, &writeFds);
             wantWrite = 0;
 
@@ -1960,11 +2019,19 @@ static int ssh_worker(thread_ctx_t* threadCtx)
                         #endif
                     }
                     else if (rc == WS_CHANNEL_CLOSED) {
-                        #ifdef WOLFSSH_FWD
                         /* wolfSSH_worker() names the channel only for the
                          * data and EOF statuses; DoChannelClose() recorded
                          * the id it retired. */
                         wolfSSH_GetLastRxId(ssh, &lastChannel);
+                        #ifdef WOLFSSH_SHELL
+                        /* Nobody is left to take what the shell is owed, and
+                         * waiting on it would outlast the shell. */
+                        if (lastChannel == threadCtx->shellCtx.channelId) {
+                            threadCtx->shellCtx.bufferIdx = 0;
+                            threadCtx->shellCtx.bufferOff = 0;
+                        }
+                        #endif
+                        #ifdef WOLFSSH_FWD
                         if (lastChannel == threadCtx->fwdCtx.channelId) {
                             if (threadCtx->fwdCtx.appFd == -1) {
                                 /* The LOCAL_CLEANUP handler ran ahead of
@@ -2034,7 +2101,7 @@ static int ssh_worker(thread_ctx_t* threadCtx)
                                         "errno =%x\n",
                                         cnt_r, err);
                             #endif
-                            break;
+                            shellDry = 1;
                         }
                     }
                     else {
@@ -2059,10 +2126,19 @@ static int ssh_worker(thread_ctx_t* threadCtx)
                         break;
                     }
                     #ifdef WOLFSSH_SHELL
-                    if (threadCtx->shellCtx.appFd >= 0
-                            && app_pump_to_fd(ssh, &threadCtx->shellCtx,
-                                0) < 0) {
-                        break;
+                    if (threadCtx->shellCtx.appFd >= 0 && !shellInputDone) {
+                        int pumpRet;
+
+                        pumpRet = app_pump_to_fd(ssh, &threadCtx->shellCtx, 0);
+                        /* A pty whose shell is gone refuses the write while
+                         * it still holds output, so only the input stops
+                         * here. Any other code is the channel's. */
+                        if (pumpRet == WS_FATAL_ERROR) {
+                            shellInputDone = 1;
+                        }
+                        else if (pumpRet < 0) {
+                            break;
+                        }
                     }
                     #endif
                 }

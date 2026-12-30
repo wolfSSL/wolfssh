@@ -209,10 +209,12 @@ typedef struct {
 #ifdef WOLFSSH_SHELL
     byte shellBuffer[EXAMPLE_BUFFER_SZ];
 #endif
+#if defined(WOLFSSH_SHELL) || defined(WOLFSSH_AGENT) || defined(WOLFSSH_FWD)
     byte channelBuffer[EXAMPLE_BUFFER_SZ];
-    /* The EOF drain holds an unsent tail across worker passes,
+#endif
+    /* The echo holds an unsent tail across worker passes,
      * so it cannot share channelBuffer with the read path. */
-    byte eofBuffer[EXAMPLE_BUFFER_SZ];
+    byte echoBuffer[EXAMPLE_BUFFER_SZ];
     char statsBuffer[EXAMPLE_BUFFER_SZ];
 } thread_ctx_t;
 
@@ -238,6 +240,9 @@ static byte find_char(const byte* str, const byte* buf, word32 bufSz)
 
 static int dump_stats(thread_ctx_t* ctx)
 {
+    int ret;
+    int error;
+    int savedError;
     word32 statsSz;
     word32 txCount, rxCount, seq, peerSeq;
 
@@ -251,7 +256,21 @@ static int dump_stats(thread_ctx_t* ctx)
     statsSz = (word32)WSTRLEN(ctx->statsBuffer);
 
     fprintf(stderr, "%s", ctx->statsBuffer);
-    return wolfSSH_stream_send(ctx->ssh, (byte*)ctx->statsBuffer, statsSz);
+    savedError = ctx->ssh->error;
+    ret = wolfSSH_stream_send(ctx->ssh, (byte*)ctx->statsBuffer, statsSz);
+    if (ret <= 0) {
+        error = wolfSSH_get_error(ctx->ssh);
+        /* The peer misses this report, which is no reason to disconnect. */
+        if (error == WS_REKEYING || error == WS_WINDOW_FULL) {
+            ctx->ssh->error = savedError;
+            ret = (int)statsSz;
+        }
+        else if (error == WS_WANT_WRITE) {
+            ret = (int)statsSz;
+        }
+    }
+
+    return ret;
 }
 
 
@@ -798,15 +817,87 @@ static void ChildSig(int sig)
 }
 #endif
 
+/* Loop the channel's buffered data back to it. echoBuffer holds what the
+ * channel has not taken yet, from off to sz. Sets dry once the channel holds
+ * nothing more. Returns 0, or negative to end the session. */
+static int echo_pump(WOLFSSH* ssh, thread_ctx_t* threadCtx, word32 channelId,
+        int* sz, int* off, int* dry)
+{
+    int savedError;
+    int freshSz;
+    int cnt;
+
+    *dry = 0;
+
+    while (ChildRunning) {
+        freshSz = 0;
+
+        /* The read consumes the bytes from the channel, so take the next
+         * chunk only once the last one is out. */
+        if (*off == *sz) {
+            *off = *sz = 0;
+            cnt = wolfSSH_ChannelIdRead(ssh, channelId, threadCtx->echoBuffer,
+                    sizeof threadCtx->echoBuffer);
+            if (cnt < 0)
+                return cnt;
+            if (cnt == 0) {
+                *dry = 1;
+                break;
+            }
+            #ifdef SHELL_DEBUG
+                buf_dump(threadCtx->echoBuffer, cnt);
+            #endif
+            #ifdef WOLFSSL_ESPIDF
+            /* Only the Espressif example shows characters */
+            SERVER_ECHO("echo", "Byte= %d, Char=`%c`, len=%d",
+                              (byte)threadCtx->echoBuffer[0],
+                              (char)threadCtx->echoBuffer[0], cnt);
+            #endif
+            *sz = freshSz = cnt;
+        }
+
+        /* A send is bounded by the peer's window and packet size, so a short
+         * one is normal. */
+        while (*off < *sz) {
+            savedError = ssh->error;
+            cnt = wolfSSH_ChannelIdSend(ssh, channelId,
+                    threadCtx->echoBuffer + *off, *sz - *off);
+            if (cnt <= 0) {
+                if (cnt == WS_REKEYING || cnt == WS_WINDOW_FULL) {
+                    /* Owed, not failed: put back the code from before the
+                     * send and retry on a later pass. */
+                    ssh->error = savedError;
+                }
+                else if (cnt != WS_WANT_WRITE) {
+                    return (cnt < 0) ? cnt : WS_FATAL_ERROR;
+                }
+                break;
+            }
+            *off += cnt;
+        }
+
+        /* After the send, so the echo precedes what the chunk asks for */
+        if (freshSz > 0 && process_bytes(threadCtx, threadCtx->echoBuffer,
+                    (word32)freshSz)) {
+            ChildRunning = 0;
+        }
+        if (*off < *sz)
+            break;
+    }
+
+    return 0;
+}
+
+
 static int ssh_worker(thread_ctx_t* threadCtx)
 {
     WOLFSSH* ssh;
     WS_SOCKET_T sshFd;
     int rc = 0;
     int eofAnswered = 0;
-    /* Held across passes with 0 <= eofOff <= eofRead. */
-    int eofRead = 0;
-    int eofOff = 0;
+    /* Held across passes with 0 <= echoOff <= echoRead. */
+    int echoRead = 0;
+    int echoOff = 0;
     /* Without a shell there is no child to outlive the peer's EOF, and the
      * read path echoes unconditionally. */
     int echoOnly = 1;
@@ -949,12 +1040,21 @@ static int ssh_worker(thread_ctx_t* threadCtx)
 
         while (ChildRunning) {
             fd_set readFds;
+            fd_set writeFds;
             WS_SOCKET_T maxFd;
+            int wantWrite;
             int cnt_r;
+        #if defined(WOLFSSH_SHELL) || defined(WOLFSSH_AGENT) || \
+            defined(WOLFSSH_FWD)
             int cnt_w;
+        #endif
 
             FD_ZERO(&readFds);
             FD_SET(sshFd, &readFds);
+            FD_ZERO(&writeFds);
+            wantWrite = wolfSSH_OutputPending(ssh);
+            if (wantWrite)
+                FD_SET(sshFd, &writeFds);
             maxFd = sshFd;
 
 #ifdef WOLFSSH_SHELL
@@ -988,11 +1088,12 @@ static int ssh_worker(thread_ctx_t* threadCtx)
                     maxFd = fwdFd;
             }
 #endif
-            rc = select((int)maxFd + 1, &readFds, NULL, NULL, NULL);
+            rc = select((int)maxFd + 1, &readFds,
+                    wantWrite ? &writeFds : NULL, NULL, NULL);
             if (rc == -1)
                 break;
 
-            if (FD_ISSET(sshFd, &readFds)) {
+            if (FD_ISSET(sshFd, &readFds) || FD_ISSET(sshFd, &writeFds)) {
                 word32 lastChannel = 0;
 
                 /* The following tries to read from the first channel inside
@@ -1012,58 +1113,30 @@ static int ssh_worker(thread_ctx_t* threadCtx)
                         rc = err;
                 }
 
-                /* The peer is done sending: hand back the backlog and answer
-                 * its EOF, since the library no longer answers for us. Off
-                 * the channel's own state, not the once-only WS_EOF status.
-                 * Echo mode only; a shell child on a pty still produces. */
+                /* On every pass, whatever the worker reported: echo what the
+                 * channel holds, then answer the peer's EOF, since the
+                 * library no longer answers for us. Off the channel's own
+                 * state, not the once-only WS_EOF status. Echo mode only; a
+                 * shell child on a pty still produces. */
                 if (!eofAnswered && echoOnly) {
-                    WOLFSSH_CHANNEL* eofChannel;
+                    WOLFSSH_CHANNEL* echoChannel;
 
-                    eofChannel = wolfSSH_ChannelFind(ssh, shellChannelId,
+                    echoChannel = wolfSSH_ChannelFind(ssh, shellChannelId,
                             WS_CHANNEL_ID_SELF);
-                    if (eofChannel != NULL
-                            && wolfSSH_ChannelGetEof(eofChannel)) {
-                        int eofSent;
-                        int eofDrained = 0;
+                    if (echoChannel != NULL) {
+                        int echoDry = 0;
 
-                        for (;;) {
-                            /* A send is bounded by the peer's window and
-                             * packet size, so a short one is normal. Read
-                             * the next chunk only once the last one is out:
-                             * the read consumed it from the channel, so its
-                             * tail cannot be dropped. */
-                            if (eofOff == eofRead) {
-                                int eofRxd;
-
-                                eofOff = eofRead = 0;
-                                eofRxd = wolfSSH_ChannelIdRead(ssh,
-                                        shellChannelId,
-                                        threadCtx->eofBuffer,
-                                        sizeof threadCtx->eofBuffer);
-                                /* A negative read is a rekey or a stalled
-                                 * channel, not a drained one. */
-                                if (eofRxd <= 0) {
-                                    eofDrained = (eofRxd == 0);
-                                    break;
-                                }
-                                eofRead = eofRxd;
-                            }
-
-                            eofSent = wolfSSH_ChannelIdSend(ssh,
-                                    shellChannelId,
-                                    threadCtx->eofBuffer + eofOff,
-                                    eofRead - eofOff);
-                            if (eofSent <= 0)
-                                break;
-                            eofOff += eofSent;
+                        if (echo_pump(ssh, threadCtx, shellChannelId,
+                                    &echoRead, &echoOff, &echoDry) < 0) {
+                            break;
                         }
 
                         /* Only an emptied channel earns the EOF; anything
                          * else is retried on a later pass. */
-                        if (eofDrained) {
+                        if (echoDry && wolfSSH_ChannelGetEof(echoChannel)) {
                             int eofRet;
 
-                            eofRet = wolfSSH_ChannelSendEof(eofChannel);
+                            eofRet = wolfSSH_ChannelSendEof(echoChannel);
                             /* A rekey queues nothing, so the reply is still
                              * owed and the KEX traffic wakes the next pass.
                              * A short send already bundled it. */
@@ -1076,56 +1149,39 @@ static int ssh_worker(thread_ctx_t* threadCtx)
                 }
 
                 if (cnt_r < 0) {
-                    if (rc == WS_CHAN_RXD) {
-                        if (lastChannel == shellChannelId) {
+                    /* wolfSSH_worker() reports WS_REKEYING in place of
+                     * WS_CHAN_RXD while a rekey is in flight, and the data
+                     * report is never raised again, so drain on both. */
+                    if (rc == WS_CHAN_RXD || rc == WS_REKEYING) {
+                        #ifdef WOLFSSH_SHELL
+                        if (!echoOnly && lastChannel == shellChannelId) {
                             cnt_r = wolfSSH_ChannelIdRead(ssh, shellChannelId,
                                     threadCtx->channelBuffer,
                                     sizeof threadCtx->channelBuffer);
-                            if (cnt_r <= 0)
+                            if (cnt_r <= 0) {
+                                if (rc == WS_REKEYING && cnt_r == 0)
+                                    continue;
                                 break;
+                            }
                             #ifdef SHELL_DEBUG
                                 buf_dump(threadCtx->channelBuffer, cnt_r);
                             #endif
-                            #ifdef WOLFSSH_SHELL
-                                if (!threadCtx->echo) {
-                                    cnt_w = (int)write(childFd,
-                                            threadCtx->channelBuffer, cnt_r);
-                                }
-                                else {
-                                    cnt_w = wolfSSH_ChannelIdSend(ssh,
-                                            shellChannelId,
-                                            threadCtx->channelBuffer, cnt_r);
-                                    if (cnt_r > 0) {
-                                        int doStop = process_bytes(threadCtx,
-                                                threadCtx->channelBuffer,
-                                                cnt_r);
-                                        ChildRunning = !doStop;
-                                    }
-                                }
-                            #else
-                            cnt_w = wolfSSH_ChannelIdSend(ssh, shellChannelId,
+                            cnt_w = (int)write(childFd,
                                     threadCtx->channelBuffer, cnt_r);
-                            /* Only the Espressif example shows characters */
-                            SERVER_ECHO("echo", "Byte= %d, Char=`%c`, len=%d",
-                                              (byte)threadCtx->channelBuffer[0],
-                                              (char)threadCtx->channelBuffer[0],
-                                              cnt_r);
-                            if (cnt_r > 0) {
-                                int doStop = process_bytes(threadCtx,
-                                        threadCtx->channelBuffer, cnt_r);
-                                ChildRunning = !doStop;
-                            }
-                            #endif
                             if (cnt_w <= 0)
                                 break;
                         }
+                        #endif
                         #ifdef WOLFSSH_AGENT
                         if (lastChannel == agentChannelId) {
                             cnt_r = wolfSSH_ChannelIdRead(ssh, agentChannelId,
                                     threadCtx->channelBuffer,
                                     sizeof threadCtx->channelBuffer);
-                            if (cnt_r <= 0)
+                            if (cnt_r <= 0) {
+                                if (rc == WS_REKEYING && cnt_r == 0)
+                                    continue;
                                 break;
+                            }
                             #ifdef SHELL_DEBUG
                                 buf_dump(threadCtx->channelBuffer, cnt_r);
                             #endif
@@ -1143,8 +1199,11 @@ static int ssh_worker(thread_ctx_t* threadCtx)
                                     threadCtx->fwdCbCtx.channelId,
                                     threadCtx->channelBuffer,
                                     sizeof threadCtx->channelBuffer);
-                            if (cnt_r <= 0)
+                            if (cnt_r <= 0) {
+                                if (rc == WS_REKEYING && cnt_r == 0)
+                                    continue;
                                 break;
+                            }
                             #ifdef SHELL_DEBUG
                                 buf_dump(threadCtx->channelBuffer, cnt_r);
                             #endif

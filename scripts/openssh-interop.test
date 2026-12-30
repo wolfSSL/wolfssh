@@ -10,9 +10,10 @@
 # peer that disagreed about the counters would fail the first packet that
 # had to authenticate.
 #
-# Parts 1b and 1c reuse the OpenSSH client on the echoserver: 1b forwards
+# Parts 1b to 1d reuse the OpenSSH client on the echoserver: 1b forwards
 # ssh-agent through it, 1c checks that it forwards ports only with -F and
-# connects only to allowed destinations.
+# connects only to allowed destinations, 1d checks that a rekey costs neither
+# the session nor a shell's last output.
 #
 # Parts 1 and 2 also check that chacha20-poly1305@openssh.com is the cipher
 # negotiated. It is the AEAD whose tag covers the sequence number, so it is
@@ -258,9 +259,11 @@ check_chacha() {
 # an ephemeral port and writes it to the ready file.
 #
 # -f keeps it in echo mode; without it a build with shell support tries to
-# fork a login shell for a user who doesn't exist on this machine. Any
+# fork a login shell for a user who doesn't exist on this machine. Part 1d
+# clears echo_mode to get that shell. Any
 # argument given here is passed along, which is how the ECC sample key set
 # is selected.
+echo_mode=-f
 start_echoserver() {
     if [ $server_pid != $no_pid ]
     then
@@ -270,7 +273,7 @@ start_echoserver() {
     fi
 
     rm -f "$ready_file"
-    ./examples/echoserver/echoserver -1 -f "$@" -R "$ready_file" \
+    ./examples/echoserver/echoserver -1 $echo_mode "$@" -R "$ready_file" \
         > "$work_dir/server.log" 2>&1 &
     server_pid=$!
 
@@ -727,6 +730,94 @@ if ./apps/wolfssh-options 2>/dev/null | grep -qx 'FWD'; then
     fi
 
     echo "the echoserver connects a forward before confirming it"
+fi
+
+# Part 1d: a key exchange in flight must not cost the session. 0x06 asks the
+# echoserver for a rekey, which its next send starts; the statistics 0x05 asks
+# for are then refused, and the echo after them has to arrive all the same.
+echo "Test the echoserver's statistics during a rekey"
+
+case $echo_keys in
+    ecc) start_echoserver -e ;;
+    rsa) start_echoserver ;;
+    *) start_echoserver -j "$work_dir/ed25519.pub" ;;
+esac
+
+# The echo of the probe says the session is up, so the control bytes that
+# follow reach the echoserver one at a time.
+rm -f "$client_out" "$client_log"
+{
+    printf '%s\n' "$probe"
+    counter=0
+    while ! grep -q "$probe" "$client_out" 2>/dev/null &&
+        [ "$counter" -lt 100 ]; do
+        sleep 0.1
+        counter=$((counter + 1))
+    done
+    printf '\006'; sleep 1
+    printf '\005'; sleep 1
+    printf 'after%s\n' "$probe"; sleep 1
+    printf '\003'
+} | ssh -v -T -p $port \
+    -o StrictHostKeyChecking=no \
+    -o UserKnownHostsFile=/dev/null \
+    -o IdentitiesOnly=yes \
+    -o PreferredAuthentications=publickey \
+    -i "$work_dir/id" hansel@127.0.0.1 \
+    > "$client_out" 2> "$client_log" &
+wait_with_limit $!
+
+[ `grep -c 'SSH2_MSG_NEWKEYS received' "$client_log"` -ge 2 ] \
+    || fail "the echoserver didn't rekey"
+grep -a -q 'Statistics for Thread' "$work_dir/server.log" \
+    || fail "the echoserver wasn't asked for its statistics"
+grep -a -q "after$probe" "$client_out" \
+    || fail "the session didn't survive its statistics during a rekey"
+
+# A shell that exits with output still held back by a rekey. The shell runs as
+# the user running this test, who logs in with a password made up here, since
+# which key types work depends on the build.
+shell_user=`id -un 2>/dev/null` || shell_user=
+shell_home=
+[ -n "$shell_user" ] && shell_home=`eval echo "~$shell_user"`
+if ! ./apps/wolfssh-options 2>/dev/null | grep -qx 'SHELL'; then
+    echo "the echoserver has no shell support, skipping the shell exit"
+elif [ ! -d "$shell_home" ] || [ ! -x "$shell_home" ]; then
+    [ "$require_openssh" = "1" ] \
+        && fail "no account with a home directory to run a shell as"
+    echo "no account with a home directory, skipping the shell exit"
+else
+    echo "Test a shell that exits during a rekey"
+
+    printf '#!/bin/sh\necho "%s"\n' "$probe" > "$work_dir/askpass"
+    chmod 700 "$work_dir/askpass"
+
+    echo_mode=
+    start_echoserver -P "$shell_user:$probe"
+    echo_mode=-f
+
+    # RekeyLimit keeps a key exchange going through most of the output.
+    rm -f "$client_out" "$client_log"
+    printf '%s; exit\n' \
+        "awk 'BEGIN { for (i = 1; i <= 20000; i++) print \"line\" i }'" | \
+        SSH_ASKPASS="$work_dir/askpass" SSH_ASKPASS_REQUIRE=force \
+        ssh -v -tt -p $port \
+            -o RekeyLimit=4K \
+            -o StrictHostKeyChecking=no \
+            -o UserKnownHostsFile=/dev/null \
+            -o BatchMode=no \
+            -o PasswordAuthentication=yes \
+            -o NumberOfPasswordPrompts=1 \
+            -o PreferredAuthentications=password \
+            "$shell_user"@127.0.0.1 \
+            > "$client_out" 2> "$client_log" &
+    wait_with_limit $! || fail "the shell session didn't end cleanly"
+
+    [ `grep -c 'SSH2_MSG_NEWKEYS received' "$client_log"` -ge 2 ] \
+        || fail "the shell session didn't rekey"
+    shell_lines=`tr -d '\r' < "$client_out" | grep -a -c 'line[0-9][0-9]*$'`
+    [ "$shell_lines" -eq 20000 ] \
+        || fail "the shell's exit lost output ($shell_lines of 20000 lines)"
 fi
 
 # Part 2 needs an sshd to talk to, and a host key to give it. Neither is
