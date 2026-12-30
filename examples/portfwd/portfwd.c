@@ -1015,10 +1015,8 @@ THREAD_RETURN WOLFSSH_THREAD portfwd_worker(void* args)
         /* peer already hung up, just close */
         if (wolfSSH_get_error(ssh) != WS_SOCKET_ERROR_E) {
             ret = SendDisconnectAndDrain(ssh, sshFd);
-            if (ret == WS_WANT_READ || ret == WS_WANT_WRITE) {
+            if (ret == WS_WANT_READ || ret == WS_WANT_WRITE)
                 printf("Gave up on a graceful shutdown, closing the socket\n");
-                ret = WS_SUCCESS;
-            }
             else if (ret != WS_SUCCESS)
                 err_sys("Sending the disconnect failed.");
         }

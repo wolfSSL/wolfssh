@@ -307,11 +307,14 @@ static int SendSignRequest(WOLFSSH_AGENT_CTX* agent,
         msg[idx++] = MSGID_AGENT_SIGN_REQUEST;
         c32toa(keyBlobSz, msg + idx);
         idx += LENGTH_SZ;
-        WMEMCPY(msg + idx, keyBlob, keyBlobSz);
+        /* Either may be NULL when empty; memcpy() takes no NULL. */
+        if (keyBlobSz > 0)
+            WMEMCPY(msg + idx, keyBlob, keyBlobSz);
         idx += keyBlobSz;
         c32toa(dataSz, msg + idx);
         idx += LENGTH_SZ;
-        WMEMCPY(msg + idx, data, dataSz);
+        if (dataSz > 0)
+            WMEMCPY(msg + idx, data, dataSz);
         idx += dataSz;
         c32toa(flags, msg + idx);
         idx += UINT32_SZ;
@@ -2364,7 +2367,6 @@ int wolfSSH_AGENT_RelayChannel(WOLFSSH* ssh, word32 channelId)
             if (in->length - in->idx < wholeSz) {
                 /* Make room for the rest and wait for it. */
                 ret = AgentBufferPrep(agent, &agent->relayBuf, wholeSz);
-                in = agent->relayBuf;
                 break;
             }
 
