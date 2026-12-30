@@ -639,7 +639,38 @@ AC_CONFIG_LINKS([keys/gretel-key-rsa.pub:keys/gretel-key-rsa.pub
                  keys/nc-ca-b.der:keys/nc-ca-b.der
                  keys/nc-leaf-in.der:keys/nc-leaf-in.der
                  keys/nc-leaf-out.der:keys/nc-leaf-out.der
-                 keys/nc-leaf-excl.der:keys/nc-leaf-excl.der])
+                 keys/nc-leaf-excl.der:keys/nc-leaf-excl.der
+                 keys/ca-cert-ecc.pem:keys/ca-cert-ecc.pem
+                 keys/hansel-key-ecc.der:keys/hansel-key-ecc.der
+                 keys/hansel-key-ecc.pub:keys/hansel-key-ecc.pub
+                 keys/hansel-key-ecc-384.pub:keys/hansel-key-ecc-384.pub
+                 keys/hansel-key-ecc-521.pub:keys/hansel-key-ecc-521.pub
+                 keys/hansel-key-ed25519.pub:keys/hansel-key-ed25519.pub
+                 keys/hansel-key-rsa.pem:keys/hansel-key-rsa.pem
+                 keys/hansel-key-rsa.pub:keys/hansel-key-rsa.pub
+                 keys/gretel-key-ed25519.pub:keys/gretel-key-ed25519.pub
+                 keys/ossh-ca-rsa:keys/ossh-ca-rsa
+                 keys/ossh-user-rsa.pub:keys/ossh-user-rsa.pub
+                 keys/id_ecdsa:keys/id_ecdsa
+                 keys/id_ecdsa_enc:keys/id_ecdsa_enc
+                 keys/id_ecdsa.pub:keys/id_ecdsa.pub
+                 keys/ossh-user-rsa:keys/ossh-user-rsa
+                 keys/server-cert-ed25519.der:keys/server-cert-ed25519.der
+                 keys/server-cert-ed25519.pem:keys/server-cert-ed25519.pem
+                 keys/server-cert-email-san.der:keys/server-cert-email-san.der
+                 keys/server-cert.pem:keys/server-cert.pem
+                 keys/server-key-ecc-384.der:keys/server-key-ecc-384.der
+                 keys/server-key-ecc.pem:keys/server-key-ecc.pem
+                 keys/server-key-mldsa44.der:keys/server-key-mldsa44.der
+                 keys/server-key-mldsa65.der:keys/server-key-mldsa65.der
+                 keys/server-key-mldsa87.der:keys/server-key-mldsa87.der
+                 keys/server-key-mldsa44ed25519:keys/server-key-mldsa44ed25519
+                 keys/server-key-mldsa44es256:keys/server-key-mldsa44es256
+                 keys/server-key-mldsa65ed25519:keys/server-key-mldsa65ed25519
+                 keys/server-key-mldsa65es256:keys/server-key-mldsa65es256
+                 keys/server-key-mldsa87ed448:keys/server-key-mldsa87ed448
+                 keys/server-key-mldsa87es384:keys/server-key-mldsa87es384
+                 keys/server-key-rsa.pem:keys/server-key-rsa.pem])
 
 # Set the automake conditionals.
 AM_CONDITIONAL([BUILD_SERVER],[test "x$ENABLED_SERVER" = "xyes"])
