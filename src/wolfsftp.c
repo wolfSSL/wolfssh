@@ -1326,7 +1326,7 @@ static int SFTP_SetAttributes(WOLFSSH* ssh, byte* buf, word32 bufSz,
          * count goes out as zero: atr->extCount would promise records that
          * follow, and the peer's decoder reads past the end looking for
          * them. */
-        c32toa(0, buf + idx); idx += UINT32_SZ;
+        c32toa(0, buf + idx);
     }
 
     return WS_SUCCESS;
@@ -10957,7 +10957,6 @@ int wolfSSH_SFTP_Put(WOLFSSH* ssh, char* from, char* to, byte resume,
                         state->pOfst[0] = 0;
                         state->pOfst[1] = 0;
                         ssh->error = WS_SUCCESS;
-                        ret = WS_SUCCESS;
                     }
                     else if ((state->attrib.flags & WOLFSSH_FILEATRB_SIZE) == 0
                             || state->attrib.sz[0] != state->pOfst[0]

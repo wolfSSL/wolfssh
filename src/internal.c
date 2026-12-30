@@ -7961,7 +7961,8 @@ static int GetPubKeyFormat(const char* expected, const byte* pubKey,
 
     ret = GetStringRef(&nameSz, &name, pubKey, pubKeySz, pubKeyIdx);
     if (ret == WS_SUCCESS) {
-        if (nameSz != (word32)WSTRLEN(expected)
+        /* An empty name comes back NULL. */
+        if (name == NULL || nameSz != (word32)WSTRLEN(expected)
                 || WMEMCMP(name, expected, nameSz) != 0) {
             ret = WS_INVALID_ALGO_ID;
         }
