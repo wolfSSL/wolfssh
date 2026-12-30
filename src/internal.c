@@ -26994,7 +26994,13 @@ static int CompositeEccExportPrivOnly(void* key, byte* out, word32* outSz)
 /* returns 0 on success, negative on failure (wc_ecc_export_x963() code) */
 static int CompositeEccExportPub(void* key, byte* out, word32* outSz)
 {
-    return wc_ecc_export_x963((ecc_key*)key, out, outSz);
+    int ret;
+
+    PRIVATE_KEY_UNLOCK();
+    ret = wc_ecc_export_x963((ecc_key*)key, out, outSz);
+    PRIVATE_KEY_LOCK();
+
+    return ret;
 }
 
 /* returns WS_SUCCESS on success, negative WS_* error code on failure */

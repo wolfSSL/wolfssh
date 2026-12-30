@@ -16946,7 +16946,11 @@ static int test_EccUserAuthCurveMismatch(void)
             result = -778;
             goto caseDone;
         }
-        if (wc_ecc_export_x963(&key, q, &qSz) != 0) {
+        /* FIPS gates wc_ecc_export_x963() behind the private key lock. */
+        PRIVATE_KEY_UNLOCK();
+        ret = wc_ecc_export_x963(&key, q, &qSz);
+        PRIVATE_KEY_LOCK();
+        if (ret != 0) {
             result = -779;
             goto caseDone;
         }
@@ -19558,8 +19562,10 @@ static int test_DoUserAuthRequestMlDsaComposite_Names(const char* keyTypeName,
     else if (params.tradType == TRAD_TYPE_ECC) {
 #ifndef WOLFSSH_NO_ECDSA
         word32 sz = params.tradPubSz;
-        if (wc_ecc_export_x963(&eccKey, tradPub,
-            &sz) != 0 || sz != params.tradPubSz) { result = -721; goto done; }
+        PRIVATE_KEY_UNLOCK();
+        ret = wc_ecc_export_x963(&eccKey, tradPub, &sz);
+        PRIVATE_KEY_LOCK();
+        if (ret != 0 || sz != params.tradPubSz) { result = -721; goto done; }
 #endif
     }
 
@@ -21575,7 +21581,11 @@ static int test_ReadPublicKeyAsn1Ecc(int curveSz, const char* keyName,
         }
     }
     if (result == 0) {
-        if (wc_ecc_export_x963(&eccKey, q, &qSz) != 0) {
+        /* FIPS gates wc_ecc_export_x963() behind the private key lock. */
+        PRIVATE_KEY_UNLOCK();
+        ret = wc_ecc_export_x963(&eccKey, q, &qSz);
+        PRIVATE_KEY_LOCK();
+        if (ret != 0) {
             result = -6946;
         }
     }
@@ -26051,6 +26061,7 @@ static int mlKemClientAgree(const MlKemClientCase* tc, word32 kSz,
             goto out;
         }
     #endif
+        PRIVATE_KEY_UNLOCK();
         if (wc_ecc_make_key_ex(ssh->rng, (int)tc->classicSz, &peerEcc,
                     curveId) != 0
                 || wc_ecc_export_x963(&peerEcc, f + ctSz, &pubSz) != 0
@@ -26061,8 +26072,10 @@ static int mlKemClientAgree(const MlKemClientCase* tc, word32 kSz,
                 || wc_ecc_shared_secret(&peerEcc, &clientEcc,
                     expected + WC_ML_KEM_SS_SZ, &classicSz) != 0) {
             result = -7306;
-            goto out;
         }
+        PRIVATE_KEY_LOCK();
+        if (result != 0)
+            goto out;
 #endif
     }
     if (classicSz != tc->classicSz) {
