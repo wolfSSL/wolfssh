@@ -1379,15 +1379,55 @@ static int test_RsaKeyGen(void)
 #ifndef WOLFSSH_NO_ECDSA
 static int test_EcdsaKeyGen(void)
 {
+    static const struct {
+        word32 size;
+        int curveId;
+    } cases[] = {
+    #ifndef WOLFSSH_NO_ECDSA_SHA2_NISTP256
+        { WOLFSSH_ECDSAKEY_PRIME256, ECC_SECP256R1 },
+    #endif
+    #ifndef WOLFSSH_NO_ECDSA_SHA2_NISTP384
+        { WOLFSSH_ECDSAKEY_PRIME384, ECC_SECP384R1 },
+    #endif
+    #ifndef WOLFSSH_NO_ECDSA_SHA2_NISTP521
+        { WOLFSSH_ECDSAKEY_PRIME521, ECC_SECP521R1 },
+    #endif
+    };
     int result = 0;
     byte der[1200];
     int derSz;
+    word32 i;
 
-    derSz = wolfSSH_MakeEcdsaKey(der, sizeof(der),
-                               WOLFSSH_ECDSAKEY_PRIME256);
-    if (derSz < 0) {
-        printf("EcdsaKeyGen: MakeEcdsaKey failed\n");
-        result = -104;
+    for (i = 0; result == 0 && i < sizeof(cases) / sizeof(cases[0]); i++) {
+        ecc_key key;
+        word32 idx = 0;
+
+        derSz = wolfSSH_MakeEcdsaKey(der, sizeof(der), cases[i].size);
+        if (derSz < 0) {
+            printf("EcdsaKeyGen: MakeEcdsaKey(%u) failed\n", cases[i].size);
+            result = -104;
+            break;
+        }
+        if (wc_ecc_init(&key) != 0) {
+            result = -106;
+            break;
+        }
+        if (wc_EccPrivateKeyDecode(der, &idx, &key, (word32)derSz) != 0
+                || key.dp == NULL || key.dp->id != cases[i].curveId) {
+            printf("EcdsaKeyGen: size %u gave the wrong curve\n",
+                    cases[i].size);
+            result = -107;
+        }
+        wc_ecc_free(&key);
+    }
+
+    /* 512 is brainpoolP512r1's size, which SSH has no algorithm for. */
+    if (result == 0) {
+        derSz = wolfSSH_MakeEcdsaKey(der, sizeof(der), 512);
+        if (derSz != WS_BAD_ARGUMENT) {
+            printf("EcdsaKeyGen: MakeEcdsaKey(512) not rejected\n");
+            result = -108;
+        }
     }
 
     return result;
@@ -3638,14 +3678,19 @@ static int test_DoReceive_RejectsMisalignedCtr(void)
     }
 
     if (wc_AesInit(&ssh->decryptCipher.cipher.aes, ssh->ctx->heap,
-                INVALID_DEVID) != 0
-            || wc_AesSetKey(&ssh->decryptCipher.cipher.aes, key, sizeof(key),
-                iv, AES_ENCRYPTION) != 0) {
+            INVALID_DEVID) != 0) {
         result = -805;
         goto done5;
     }
+    /* claim the context before setting the key so wolfSSH_free frees it
+     * even if the key set fails */
     ssh->decryptCipher.isInit = 1;
     ssh->decryptCipher.cipherType = ID_AES256_CTR;
+    if (wc_AesSetKey(&ssh->decryptCipher.cipher.aes, key, sizeof(key), iv,
+            AES_ENCRYPTION) != 0) {
+        result = -810;
+        goto done5;
+    }
     ssh->peerEncryptId = ID_AES256_CTR;
     ssh->peerAeadMode = 0;
     ssh->peerBlockSz = AES_BLOCK_SIZE;
@@ -3796,14 +3841,19 @@ static int test_DoReceive_CbcRejectDiscards(void)
         WMEMSET(record + sizeof(pkt), 0, WC_SHA256_DIGEST_SIZE);
 
         if (wc_AesInit(&ssh->decryptCipher.cipher.aes, ssh->ctx->heap,
-                    INVALID_DEVID) != 0
-                || wc_AesSetKey(&ssh->decryptCipher.cipher.aes, key,
-                    sizeof(key), iv, AES_DECRYPTION) != 0) {
+                    INVALID_DEVID) != 0) {
             result = -844;
             goto done6;
         }
+        /* claim the context before setting the key so wolfSSH_free frees it
+         * even if the key set fails */
         ssh->decryptCipher.isInit = 1;
         ssh->decryptCipher.cipherType = ID_AES128_CBC;
+        if (wc_AesSetKey(&ssh->decryptCipher.cipher.aes, key, sizeof(key),
+                    iv, AES_DECRYPTION) != 0) {
+            result = -852;
+            goto done6;
+        }
         ssh->peerEncryptId = ID_AES128_CBC;
         ssh->peerAeadMode = 0;
         ssh->peerBlockSz = AES_BLOCK_SIZE;
@@ -4080,14 +4130,19 @@ static int test_DoReceive_RejectsMisalignedAead(void)
     totalLen = UINT32_SZ + payloadSz + AES_BLOCK_SIZE;
 
     if (wc_AesInit(&ssh->decryptCipher.cipher.aes, ssh->ctx->heap,
-                INVALID_DEVID) != 0
-            || wc_AesGcmSetKey(&ssh->decryptCipher.cipher.aes, key,
-                sizeof(key)) != 0) {
+            INVALID_DEVID) != 0) {
         result = -786;
         goto done4;
     }
+    /* claim the context before setting the key so wolfSSH_free frees it
+     * even if the key set fails */
     ssh->decryptCipher.isInit = 1;
     ssh->decryptCipher.cipherType = ID_AES256_GCM;
+    if (wc_AesGcmSetKey(&ssh->decryptCipher.cipher.aes, key,
+            sizeof(key)) != 0) {
+        result = -790;
+        goto done4;
+    }
     ssh->peerEncryptId = ID_AES256_GCM;
     ssh->peerAeadMode = 1;
     ssh->peerBlockSz = AES_BLOCK_SIZE;
@@ -12996,6 +13051,83 @@ static int test_SendChannelEofConnReset(void)
     if (ret != WS_SUCCESS) { result = -1757; goto done; }
     if (ssh->outputBuffer.length - ssh->outputBuffer.idx != queued) {
         result = -1758;
+        goto done;
+    }
+
+done:
+    wolfSSH_free(ssh);
+    wolfSSH_CTX_free(ctx);
+    return result;
+}
+#endif /* NO_WOLFSSH_CLIENT */
+
+
+#ifndef NO_WOLFSSH_CLIENT
+typedef struct HwLatchCtx {
+    WOLFSSH_CHANNEL* ch;
+    int calls;
+    int eofTxd;
+    int closeTxd;
+} HwLatchCtx;
+
+static int HwLatchCb(byte side, void* ctx)
+{
+    HwLatchCtx* hc = (HwLatchCtx*)ctx;
+
+    (void)side;
+    hc->calls++;
+    hc->eofTxd = hc->ch->eofTxd;
+    hc->closeTxd = hc->ch->closeTxd;
+    return WS_SUCCESS;
+}
+
+/* The highwater callback can reenter and send, so it must see the EOF and
+ * the close already latched, or a resend would queue a second one. */
+static int test_SendChannelEofLatchBeforeHighwater(void)
+{
+    WOLFSSH_CTX*     ctx = NULL;
+    WOLFSSH*         ssh = NULL;
+    WOLFSSH_CHANNEL* ch  = NULL;
+    HwLatchCtx       hc;
+    int              result = 0;
+    int              ret;
+
+    WMEMSET(&hc, 0, sizeof(hc));
+
+    ctx = wolfSSH_CTX_new(WOLFSSH_ENDPOINT_CLIENT, NULL);
+    if (ctx == NULL)
+        return -1796;
+    wolfSSH_SetIOSend(ctx, DiscardIoSend);
+    /* Any packet sent crosses a one-byte mark. */
+    wolfSSH_SetHighwaterCb(ctx, 1, HwLatchCb);
+
+    ssh = wolfSSH_new(ctx);
+    if (ssh == NULL) { result = -1797; goto done; }
+    ssh->connectState = CONNECT_SERVER_USERAUTH_ACCEPT_DONE;
+    wolfSSH_SetHighwaterCtx(ssh, &hc);
+
+    ch = ChannelNew(ssh, ID_CHANTYPE_SESSION,
+                    DEFAULT_WINDOW_SZ, DEFAULT_MAX_PACKET_SZ);
+    if (ch == NULL) { result = -1798; goto done; }
+    if (ChannelAppend(ssh, ch) != WS_SUCCESS) {
+        ChannelDelete(ch, ssh->ctx->heap);
+        result = -1799;
+        goto done;
+    }
+    ch->openConfirmed = 1;
+    hc.ch = ch;
+
+    ret = wolfSSH_ChannelSendEof(ch);
+    if (ret != WS_SUCCESS || hc.calls != 1 || !hc.eofTxd) {
+        result = -1789;
+        goto done;
+    }
+
+    /* A fresh key epoch, so the mark fires again for the close. */
+    ssh->highwaterFlag = 0;
+    ret = SendChannelClose(ssh, ch->peerChannel);
+    if (ret != WS_SUCCESS || hc.calls != 2 || !hc.closeTxd) {
+        result = -1807;
         goto done;
     }
 
@@ -33396,6 +33528,13 @@ int wolfSSH_UnitTest(int argc, char** argv)
 #ifndef NO_WOLFSSH_CLIENT
     unitResult = test_SendChannelEofConnReset();
     printf("SendChannelEofConnReset: %s\n",
+           (unitResult == 0 ? "SUCCESS" : "FAILED"));
+    testResult = testResult || unitResult;
+#endif /* NO_WOLFSSH_CLIENT */
+
+#ifndef NO_WOLFSSH_CLIENT
+    unitResult = test_SendChannelEofLatchBeforeHighwater();
+    printf("SendChannelEofLatchBeforeHighwater: %s\n",
            (unitResult == 0 ? "SUCCESS" : "FAILED"));
     testResult = testResult || unitResult;
 #endif /* NO_WOLFSSH_CLIENT */

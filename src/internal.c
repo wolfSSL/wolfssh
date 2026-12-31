@@ -15420,8 +15420,9 @@ static int DoPacket(WOLFSSH* ssh, byte* bufferConsumed)
             WLOG(WS_LOG_DEBUG, "Decoding MSGID_KEXINIT");
             ret = DoKexInit(ssh, buf + idx, payloadSz, &payloadIdx);
             /* Don't answer a KEXINIT that failed to negotiate; DoKexInit()
-             * has already disconnected. A healthy rekey lands here as
-             * WS_REKEYING, so this cannot test for WS_SUCCESS. */
+             * has already disconnected. A rekey whose KEXINIT reply is still
+             * queued returns WS_WANT_WRITE, so this cannot test for
+             * WS_SUCCESS. */
             if (!IsKexMatchError(ret) && ssh->isKeying &&
                     ssh->connectState == CONNECT_SERVER_CHANNEL_REQUEST_DONE) {
                 if (ssh->handshake->kexId == ID_DH_GEX_SHA256) {
@@ -25424,15 +25425,17 @@ int SendChannelEof(WOLFSSH* ssh, word32 peerChannelId)
     }
 
     if (ret == WS_SUCCESS) {
-        ret = wolfSSH_SendPacket(ssh);
+        ret = SendPacketFlush(ssh);
         /* Committed once bundled, so a retry queues no second EOF. Unless
          * the send discarded the buffer and took the EOF with it, which only
-         * an emptied buffer tells us apart -- and that reading is knowingly
-         * imprecise: a flush that sent the EOF and then failed on a later
-         * packet empties the buffer too, and leaves this clear. */
+         * an emptied buffer tells us apart. */
         if (ret != WS_SOCKET_ERROR_E || wolfSSH_OutputPending(ssh))
             channel->eofTxd = 1;
     }
+
+    /* After the latch: the callback can reenter and send. */
+    if (ret == WS_SUCCESS)
+        ret = HighwaterCheck(ssh, WOLFSSH_HWSIDE_TRANSMIT);
 
     WLOG(WS_LOG_DEBUG, "Leaving SendChannelEof(), ret = %d", ret);
     return ret;
@@ -25596,12 +25599,15 @@ int SendChannelClose(WOLFSSH* ssh, word32 peerChannelId)
     }
 
     if (ret == WS_SUCCESS) {
-        ret = wolfSSH_SendPacket(ssh);
+        ret = SendPacketFlush(ssh);
         /* Same terms as SendChannelEof(). A closeTxd for a close that never
          * left makes wolfSSH_shutdown() skip the teardown. */
         if (ret != WS_SOCKET_ERROR_E || wolfSSH_OutputPending(ssh))
             channel->closeTxd = 1;
     }
+
+    if (ret == WS_SUCCESS)
+        ret = HighwaterCheck(ssh, WOLFSSH_HWSIDE_TRANSMIT);
 
     WLOG(WS_LOG_DEBUG, "Leaving SendChannelClose(), ret = %d", ret);
     return ret;
