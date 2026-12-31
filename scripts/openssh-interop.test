@@ -935,6 +935,10 @@ fi
 login_user=${USER:-`id -un`}
 [ -z "$login_user" ] && fail "couldn't work out who is running this"
 
+# Set to -Y for a client built without known_hosts support, which refuses
+# every host key otherwise.
+accept_key=
+
 run_wolfssh_client() {
     cat "$2" > "$work_dir/authorized_keys" \
         || fail "couldn't write the authorized_keys file"
@@ -946,6 +950,7 @@ run_wolfssh_client() {
     # refused, and a prompt with nothing behind it hangs the run.
     HOME="$work_dir" ./examples/client/client \
         -h 127.0.0.1 -p $sshd_port -u "$login_user" -i "$1" -j "$2" -x \
+        $accept_key \
         < /dev/null > "$client_out" 2>&1 &
     wait_with_limit $!
 }
@@ -962,7 +967,17 @@ restart_sshd() {
 
 run_wolfssh_client "$keys_dir/hansel-key-ecc.der" \
         "$keys_dir/hansel-key-ecc.pub"
-if [ $? -ne 0 ]; then
+client_status=$?
+if [ "$client_status" -ne 0 ] &&
+    grep -q "No known_hosts support" "$client_out"; then
+    echo "the client has no known_hosts support, retrying with -Y"
+    accept_key=-Y
+    restart_sshd
+    run_wolfssh_client "$keys_dir/hansel-key-ecc.der" \
+        "$keys_dir/hansel-key-ecc.pub"
+    client_status=$?
+fi
+if [ "$client_status" -ne 0 ]; then
     echo "the ECC attempt failed, retrying with the RSA client key"
     restart_sshd
     run_wolfssh_client "$keys_dir/hansel-key-rsa.der" \
@@ -1040,6 +1055,7 @@ run_wolfssh_agent_client() {
     rm -f "$client_out"
     HOME="$work_dir" ./examples/client/client \
         -h 127.0.0.1 -p $sshd_port -u "$login_user" -a -j "$1" -x \
+        $accept_key \
         < /dev/null > "$client_out" 2>&1 &
     wait_with_limit $!
 }
