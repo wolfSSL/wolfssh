@@ -1534,7 +1534,12 @@ static int SetupCTX(WOLFSSHD_CONFIG* conf, WOLFSSH_CTX** ctx,
             "[SSHD] A cert with no EKU, or one naming clientAuth or "
             "secureShellClient, whose subject matches is accepted for login.");
     #endif
+    #ifndef NO_TLS
         sslCtx = wolfSSL_CTX_new(wolfSSLv23_server_method());
+    #else
+        /* There are no TLS methods to name; wolfSSL ignores the argument. */
+        sslCtx = wolfSSL_CTX_new(NULL);
+    #endif
         if (sslCtx == NULL) {
             wolfSSH_Log(WS_LOG_ERROR,
                 "[SSHD] Unable to create temporary CTX for the system CAs");
